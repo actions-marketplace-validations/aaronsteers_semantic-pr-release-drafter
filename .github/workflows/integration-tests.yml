@@ -365,7 +365,7 @@ jobs:
     name: ${{ matrix.test-name }}
     steps:
       - name: Checkout action code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
