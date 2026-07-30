@@ -1,4 +1,4 @@
-name: Integration Tests
+name: E2E Smoke Tests
 
 on:
   push:
@@ -143,7 +143,7 @@ jobs:
             expected-body: |
               ## ✨ New Features
 
-              * Add new feature (https://github.com/aaronsteers/semantic-pr-release-drafter/pull/100) 
+              * Add new feature (https://github.com/aaronsteers/semantic-pr-release-drafter/pull/100)
 
               ## 🐛 Bug Fixes
 
@@ -151,7 +151,7 @@ jobs:
 
               ---
 
-              **Full Changelog**: https://github.com/aaronsteers/semantic-pr-release-drafter/compare/v1.0.0...v1.1.0
+              _See also: [Full Release Notes (v1.x family)](https://github.com/aaronsteers/semantic-pr-release-drafter/releases?q=tag:v1) | [Full Changelog (v1.0.0...v1.1.0)](https://github.com/aaronsteers/semantic-pr-release-drafter/compare/v1.0.0...v1.1.0)_
             # No template, change-template, category-template, or categories provided
             # This tests the zero-config path
 
@@ -267,6 +267,36 @@ jobs:
                 commit-types:
                   - fix
 
+          # Test $SCOPE template variable with scope-template, force-lowercase, and comma normalization
+          - test-name: 'scope-template-variable'
+            test-start-version-string: 'v1.0.0'
+            test-commit-list: |
+              feat(registry): add delete command (#600)
+              feat(cli,mcp): new cool stuff (#601)
+              fix: resolve bug (#602)
+            expected-version-string: '1.1.0'
+            expected-body: |
+              ## Features
+
+              * cli, mcp: New cool stuff (#601)
+              * registry: Add delete command (#600)
+
+              ## Bug Fixes
+
+              * Resolve bug (#602)
+            template: |
+              $CHANGES
+            change-template: '* $SCOPE$TITLE (#$NUMBER)'
+            scope-template: '$SCOPE: '
+            category-template: '## $TITLE'
+            categories: |
+              - title: Features
+                commit-types:
+                  - feat
+              - title: Bug Fixes
+                commit-types:
+                  - fix
+
           # Test display-order feature
           # Categories are evaluated in config order but displayed sorted by display-order
           - test-name: 'display-order-feature'
@@ -340,6 +370,33 @@ jobs:
             # Flag to indicate this test needs attach-files setup
             needs-attach-files: true
 
+          # Test not-ready input: banner is prepended to body
+          - test-name: 'not-ready-banner'
+            test-start-version-string: 'v1.0.0'
+            test-commit-list: |
+              feat: add new feature (#110)
+            expected-version-string: '1.1.0'
+            expected-body: |
+              > [!CAUTION]
+              > **NOT READY FOR PUBLISHING**
+              >
+              > This release draft is still being prepared. Do not publish until this banner is removed.
+              >
+              > [View the workflow run preparing this release](RUN_URL)
+
+              ## Features
+
+              * Add new feature (#110)
+            template: |
+              $CHANGES
+            change-template: '* $TITLE (#$NUMBER)'
+            category-template: '## $TITLE'
+            categories: |
+              - title: Features
+                commit-types:
+                  - feat
+            not-ready: 'true'
+
           # Test attach-files failure when no files match the pattern
           # Verifies that the action fails with a clear error message
           - test-name: 'attach-files-no-match-fails'
@@ -361,6 +418,62 @@ jobs:
                   - feat
             # This test expects failure - no files will match
             attach-files-expect-failure: true
+
+          - test-name: 'monorepo-dummy-project-a-release'
+            test-start-version-string: 'dummy-project-a/v1.4.0'
+            test-commit-list: |
+              feat(existing-project): add existing project feature (#600)|dummy-project/existing-project/feature.md
+              feat(dummy-project-a): add dummy project a feature (#601)|dummy-project/dummy-project-a/feature.md
+              fix(dummy-project-b): fix dummy project b bug (#602)|dummy-project/dummy-project-b/fix.md
+              fix(dummy-project-a): patch dummy project a bug (#603)|dummy-project/dummy-project-a/fix.md
+            expected-version-string: '1.5.0'
+            expected-tag-name: 'dummy-project-a/v1.5.0'
+            expected-body: |
+              ## Dummy Project A Features
+
+              * Add dummy project a feature (#601)
+
+              ## Dummy Project A Fixes
+
+              * Patch dummy project a bug (#603)
+            config-name: 'release-drafter-dummy-project-a.yml'
+            dummy-config-source: 'dummy-project/release-drafter-dummy-project-a.yml'
+
+          - test-name: 'monorepo-dummy-project-b-release'
+            test-start-version-string: 'dummy-project-b/v2.7.3'
+            test-commit-list: |
+              feat(existing-project): add existing project feature (#600)|dummy-project/existing-project/feature.md
+              feat(dummy-project-a): add dummy project a feature (#601)|dummy-project/dummy-project-a/feature.md
+              fix(dummy-project-b): fix dummy project b bug (#602)|dummy-project/dummy-project-b/fix.md
+              fix(dummy-project-a): patch dummy project a bug (#603)|dummy-project/dummy-project-a/fix.md
+            expected-version-string: '2.7.4'
+            expected-tag-name: 'dummy-project-b/v2.7.4'
+            expected-body: |
+              ## Dummy Project B Fixes
+
+              * Fix dummy project b bug (#602)
+            config-name: 'release-drafter-dummy-project-b.yml'
+            dummy-config-source: 'dummy-project/release-drafter-dummy-project-b.yml'
+
+          - test-name: 'monorepo-existing-project-release'
+            test-start-version-string: 'v3.2.0'
+            test-commit-list: |
+              feat(existing-project): add existing project feature (#600)|dummy-project/existing-project/feature.md
+              feat(dummy-project-a): add dummy project a feature (#601)|dummy-project/dummy-project-a/feature.md
+              fix(dummy-project-b): fix dummy project b bug (#602)|dummy-project/dummy-project-b/fix.md
+              fix(existing-project): patch existing project bug (#604)|dummy-project/existing-project/fix.md
+            expected-version-string: '3.3.0'
+            expected-tag-name: 'v3.3.0'
+            expected-body: |
+              ## Existing Project Features
+
+              * Add existing project feature (#600)
+
+              ## Existing Project Fixes
+
+              * Patch existing project bug (#604)
+            config-name: 'release-drafter.yml'
+            dummy-config-source: 'dummy-project/release-drafter.yml'
 
     name: ${{ matrix.test-name }}
     steps:
@@ -399,13 +512,26 @@ jobs:
               continue
             fi
             COMMIT_NUM=$((COMMIT_NUM + 1))
-            echo "Change $COMMIT_NUM" >> README.md
-            git add README.md
-            git commit -m "$commit_msg"
+            commit_subject="${commit_msg%%|*}"
+            if [ "$commit_subject" = "$commit_msg" ]; then
+              changed_file="README.md"
+            else
+              changed_file="${commit_msg#*|}"
+            fi
+            mkdir -p "$(dirname "$changed_file")"
+            echo "Change $COMMIT_NUM" >> "$changed_file"
+            git add "$changed_file"
+            git commit -m "$commit_subject"
           done <<< "${{ matrix.test-commit-list }}"
 
           # Create .github directory (required for local-git-root)
           mkdir -p .github
+
+      - name: Copy dummy project config
+        if: matrix.dummy-config-source != ''
+        run: |
+          cd "$TEST_REPO"
+          cp "$GITHUB_WORKSPACE/${{ matrix.dummy-config-source }}" ".github/${{ matrix.config-name }}"
 
       - name: Create test files for attach-files test
         if: matrix.needs-attach-files == true
@@ -437,12 +563,15 @@ jobs:
           dry-run: 'true'
           local-git-root: ${{ env.TEST_REPO }}
           base-ref-override: ${{ matrix.test-start-version-string }}
+          config-name: ${{ matrix.config-name }}
           template: ${{ matrix.template }}
           change-template: ${{ matrix.change-template }}
+          scope-template: ${{ matrix.scope-template }}
           category-template: ${{ matrix.category-template }}
           categories: ${{ matrix.categories }}
           attach-files: ${{ env.ATTACH_FILES_PATTERNS }}
           allow-major-bumps: ${{ matrix.allow-major-bumps }}
+          not-ready: ${{ matrix.not-ready }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -457,6 +586,7 @@ jobs:
           dry-run: 'true'
           local-git-root: ${{ env.TEST_REPO }}
           base-ref-override: ${{ matrix.test-start-version-string }}
+          config-name: ${{ matrix.config-name }}
           template: ${{ matrix.template }}
           change-template: ${{ matrix.change-template }}
           category-template: ${{ matrix.category-template }}
@@ -493,6 +623,22 @@ jobs:
 
           echo "Version check passed!"
 
+      - name: Verify tag name
+        if: matrix.attach-files-expect-failure != true && matrix.expected-tag-name != ''
+        run: |
+          TAG_NAME="${{ steps.release-drafter.outputs.tag-name }}"
+          EXPECTED_TAG_NAME="${{ matrix.expected-tag-name }}"
+
+          echo "Tag name: $TAG_NAME"
+          echo "Expected tag name: $EXPECTED_TAG_NAME"
+
+          if [ "$TAG_NAME" != "$EXPECTED_TAG_NAME" ]; then
+            echo "::error::Tag mismatch! Expected $EXPECTED_TAG_NAME but got $TAG_NAME"
+            exit 1
+          fi
+
+          echo "Tag name check passed!"
+
       - name: Verify changelog body matches expected output
         if: matrix.attach-files-expect-failure != true
         run: |
@@ -501,6 +647,17 @@ jobs:
           ${{ matrix.expected-body }}
           EXPECTED_EOF
           )
+
+          # Some tests intentionally use the default change-template, which includes $SHA.
+          # Dry-run test repositories produce fresh SHAs on every run, so normalize them out.
+          BODY=$(echo "$BODY" | sed -E 's/ [0-9a-f]{7}$//')
+
+          # Strip the admin metadata comment (appended by the action on every run)
+          BODY=$(echo "$BODY" | sed '/^<!-- Release drafted at .* -->$/d')
+
+          # Normalize the dynamic workflow run URL in the not-ready banner
+          # (matches http/https so custom GITHUB_SERVER_URL values, e.g. GHES, are handled)
+          BODY=$(echo "$BODY" | sed -E 's#\(https?://[^)]*/actions/runs/[0-9]+\)#(RUN_URL)#')
 
           # Normalize whitespace for comparison (trim leading/trailing, normalize newlines)
           BODY_NORMALIZED=$(echo "$BODY" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr -s '\n')

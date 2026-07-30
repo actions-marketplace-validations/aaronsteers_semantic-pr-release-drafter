@@ -1,7 +1,8 @@
 const nock = require('nock')
 const { Probot, ProbotOctokit } = require('probot')
-const { getConfigMock } = require('./helpers/config-mock')
+const { configFixture, getConfigMock } = require('./helpers/config-mock')
 const releaseDrafter = require('../index')
+const core = require('@actions/core')
 const mockedEnv = require('mocked-env')
 const pino = require('pino')
 const Stream = require('node:stream')
@@ -27,6 +28,8 @@ const graphqlCommitsPaginated1 = require('./fixtures/graphql-commits-paginated-1
 const graphqlCommitsPaginated2 = require('./fixtures/graphql-commits-paginated-2.json')
 
 nock.disableNetConnect()
+
+const _OriginalDate = global.Date
 
 const privateKey = `-----BEGIN RSA PRIVATE KEY-----
 MIICXQIBAAKBgQC2RTg7dNjQMwPzFwF0gXFRCcRHha4H24PeK7ey6Ij39ay1hy2o
@@ -70,6 +73,18 @@ describe('release-drafter', () => {
   beforeEach(() => {
     logger = []
 
+    // Fix Date so the admin timestamp comment is deterministic
+    const fixedDate = new _OriginalDate('2025-01-01T00:00:00.000Z')
+    const MockDate = function (...args) {
+      if (args.length === 0) return fixedDate
+      return new _OriginalDate(...args)
+    }
+    MockDate.prototype = _OriginalDate.prototype
+    MockDate.now = () => fixedDate.getTime()
+    MockDate.parse = _OriginalDate.parse
+    MockDate.UTC = _OriginalDate.UTC
+    global.Date = MockDate
+
     nock('https://api.github.com')
       .post('/app/installations/179208/access_tokens')
       .reply(200, { token: 'test' })
@@ -92,6 +107,8 @@ describe('release-drafter', () => {
   afterAll(nock.restore)
 
   afterEach(() => {
+    global.Date = _OriginalDate
+    jest.restoreAllMocks()
     nock.cleanAll()
     restoreEnvironment()
   })
@@ -188,6 +205,8 @@ describe('release-drafter', () => {
                     "body": "# What's Changed
 
                   * No changes
+
+                  <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                   ",
                     "draft": true,
                     "make_latest": "true",
@@ -267,6 +286,8 @@ describe('release-drafter', () => {
                   ## ⚙️ Under the Hood
 
                   * Update dependencies (https://github.com/toolmantim/release-drafter-test-project/pull/4)
+
+                  <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                   ",
                     "draft": true,
                     "make_latest": "true",
@@ -330,6 +351,8 @@ describe('release-drafter', () => {
                 * Update dependencies (https://github.com/toolmantim/release-drafter-test-project/pull/4)
 
                 Previous tag: ''
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -395,6 +418,8 @@ describe('release-drafter', () => {
                 ## ⚙️ Under the Hood
 
                 * Update dependencies (https://github.com/toolmantim/release-drafter-test-project/pull/4)
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -404,6 +429,46 @@ describe('release-drafter', () => {
                   "target_commitish": "refs/heads/master",
                 }
               `)
+              return true
+            }
+          )
+          .reply(200, releasePayload)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect.assertions(1)
+      })
+
+      it('creates a draft without marking it as latest when configured', async () => {
+        getConfigMock('config-with-latest-false.yml')
+
+        nock('https://api.github.com')
+          .get(
+            '/repos/toolmantim/release-drafter-test-project/releases?per_page=100'
+          )
+          .reply(200, [release2Payload, releasePayload, release3Payload])
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsMergeCommit)
+
+        nock('https://api.github.com')
+          .post(
+            '/repos/toolmantim/release-drafter-test-project/releases',
+            (body) => {
+              expect(body).toMatchObject({
+                draft: true,
+                make_latest: 'false',
+                name: 'v2.1.0',
+                prerelease: false,
+                tag_name: 'v2.1.0',
+                target_commitish: 'refs/heads/master',
+              })
               return true
             }
           )
@@ -460,6 +525,8 @@ describe('release-drafter', () => {
                 ## ⚙️ Under the Hood
 
                 * Update dependencies (https://github.com/toolmantim/release-drafter-test-project/pull/4)
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -505,7 +572,9 @@ describe('release-drafter', () => {
             (body) => {
               expect(body).toMatchInlineSnapshot(`
                 Object {
-                  "body": "Placeholder with example. Automatically calculated values are next major=3.0.0 (major=3, minor=0, patch=0), minor=2.1.0 (major=2, minor=1, patch=0), patch=2.0.1 (major=2, minor=0, patch=1)",
+                  "body": "Placeholder with example. Automatically calculated values are next major=3.0.0 (major=3, minor=0, patch=0), minor=2.1.0 (major=2, minor=1, patch=0), patch=2.0.1 (major=2, minor=0, patch=1)
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                ",
                   "draft": true,
                   "make_latest": "true",
                   "name": "v2.0.1 (Code name: Placeholder)",
@@ -564,7 +633,9 @@ describe('release-drafter', () => {
 
                   ## ⚙️ Under the Hood
 
-                  * Change: #4 'Update dependencies' @TimonVS",
+                  * Change: #4 'Update dependencies' @TimonVS
+                  <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                  ",
                     "draft": true,
                     "make_latest": "true",
                     "name": "v2.1.0",
@@ -624,7 +695,9 @@ describe('release-drafter', () => {
 
                   ## ⚙️ Under the Hood
 
-                  * Change: #4 'Update dependencies'",
+                  * Change: #4 'Update dependencies'
+                  <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                  ",
                     "draft": true,
                     "make_latest": "true",
                     "name": "v2.1.0",
@@ -684,7 +757,9 @@ describe('release-drafter', () => {
 
                   ## ⚙️ Under the Hood
 
-                  * Change: #4 'Update dependencies' @TimonVS",
+                  * Change: #4 'Update dependencies' @TimonVS
+                  <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                  ",
                     "draft": true,
                     "make_latest": "true",
                     "name": "v2.1.0",
@@ -729,7 +804,9 @@ describe('release-drafter', () => {
               (body) => {
                 expect(body).toMatchInlineSnapshot(`
                   Object {
-                    "body": "A big thanks to: @TimonVS and Ada Lovelace",
+                    "body": "A big thanks to: @TimonVS and Ada Lovelace
+                  <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                  ",
                     "draft": true,
                     "make_latest": "true",
                     "name": "v2.1.0",
@@ -772,7 +849,9 @@ describe('release-drafter', () => {
               (body) => {
                 expect(body).toMatchInlineSnapshot(`
                   Object {
-                    "body": "A big thanks to: Nobody",
+                    "body": "A big thanks to: Nobody
+                  <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                  ",
                     "draft": true,
                     "make_latest": "true",
                     "name": "v2.0.1",
@@ -817,7 +896,9 @@ describe('release-drafter', () => {
               (body) => {
                 expect(body).toMatchInlineSnapshot(`
                   Object {
-                    "body": "A big thanks to: Ada Lovelace",
+                    "body": "A big thanks to: Ada Lovelace
+                  <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                  ",
                     "draft": true,
                     "make_latest": "true",
                     "name": "v2.1.0",
@@ -869,6 +950,8 @@ describe('release-drafter', () => {
                   "body": "# What's Changed
 
                 * No changes
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -912,7 +995,9 @@ describe('release-drafter', () => {
               (body) => {
                 expect(body).toMatchInlineSnapshot(`
                   Object {
-                    "body": "* No changes mmkay",
+                    "body": "* No changes mmkay
+                  <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                  ",
                     "draft": true,
                     "make_latest": "true",
                     "name": "v0.1.0",
@@ -933,6 +1018,74 @@ describe('release-drafter', () => {
 
           expect.assertions(1)
         })
+      })
+    })
+
+    describe('with multiple existing draft releases', () => {
+      it('updates the latest matching prefixed draft', async () => {
+        getConfigMock('config-with-tag-prefix.yml')
+
+        const publishedPrefixedRelease = {
+          ...releasePayload,
+          id: 1,
+          tag_name: 'static-tag-prefix-v2.1.0',
+          name: 'static-tag-prefix-v2.1.0',
+        }
+        const unprefixedDraft = {
+          ...releaseDrafterFixture,
+          id: 2,
+          tag_name: 'v4.0.0',
+          name: 'v4.0.0',
+          draft: true,
+        }
+        const olderPrefixedDraft = {
+          ...releaseDrafterFixture,
+          id: 3,
+          tag_name: 'static-tag-prefix-v2.1.1',
+          name: 'static-tag-prefix-v2.1.1',
+          draft: true,
+        }
+        const latestPrefixedDraft = {
+          ...releaseDrafterFixture,
+          id: 4,
+          tag_name: 'static-tag-prefix-v2.1.2',
+          name: 'static-tag-prefix-v2.1.2',
+          draft: true,
+        }
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsNoPRsPayload)
+
+        nock('https://api.github.com')
+          .get('/repos/toolmantim/release-drafter-test-project/releases')
+          .query(true)
+          .reply(200, [
+            publishedPrefixedRelease,
+            unprefixedDraft,
+            olderPrefixedDraft,
+            latestPrefixedDraft,
+          ])
+          .patch(
+            '/repos/toolmantim/release-drafter-test-project/releases/4',
+            (body) => {
+              expect(body).toMatchObject({
+                name: 'static-tag-prefix-v2.1.2 🌈',
+                tag_name: 'static-tag-prefix-v2.1.2',
+              })
+              return true
+            }
+          )
+          .reply(200, latestPrefixedDraft)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect.assertions(1)
       })
     })
 
@@ -975,6 +1128,8 @@ describe('release-drafter', () => {
                 ## ⚙️ Under the Hood
 
                 * Update dependencies (https://github.com/toolmantim/release-drafter-test-project/pull/4)
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -1028,6 +1183,8 @@ describe('release-drafter', () => {
                 * Add alien technology (https://github.com/toolmantim/release-drafter-test-project/pull/1)
 
                 **Full Changelog**: https://github.com/toolmantim/release-drafter-test-project/compare/v2.0.0...v2.1.0
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -1079,6 +1236,8 @@ describe('release-drafter', () => {
                 * Bug fixes (https://github.com/toolmantim/release-drafter-test-project/pull/3) 
                 * Add big feature (https://github.com/toolmantim/release-drafter-test-project/pull/2) 
                 * Add alien technology (https://github.com/toolmantim/release-drafter-test-project/pull/1)
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -1128,6 +1287,8 @@ describe('release-drafter', () => {
                 * Bug fixes (https://github.com/toolmantim/release-drafter-test-project/pull/3) 
                 * Add big feature (https://github.com/toolmantim/release-drafter-test-project/pull/2) 
                 * Add alien technology (https://github.com/toolmantim/release-drafter-test-project/pull/1)
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -1177,6 +1338,8 @@ describe('release-drafter', () => {
                 * Bug fixes (https://github.com/toolmantim/release-drafter-test-project/pull/3) 
                 * Add big feature (https://github.com/toolmantim/release-drafter-test-project/pull/2) 
                 * Add alien technology (https://github.com/toolmantim/release-drafter-test-project/pull/1)
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -1226,6 +1389,8 @@ describe('release-drafter', () => {
                 * Bug fixes (https://github.com/toolmantim/release-drafter-test-project/pull/20) 
                 * Add big feature (https://github.com/toolmantim/release-drafter-test-project/pull/19) 
                 * Add alien technology (https://github.com/toolmantim/release-drafter-test-project/pull/18)
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -1275,6 +1440,8 @@ describe('release-drafter', () => {
                 * Bug fixes (https://github.com/toolmantim/release-drafter-test-project/pull/20) 
                 * Add big feature (https://github.com/toolmantim/release-drafter-test-project/pull/19) 
                 * Add alien technology (https://github.com/toolmantim/release-drafter-test-project/pull/18)
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -1324,6 +1491,8 @@ describe('release-drafter', () => {
                 * Bug fixes (https://github.com/toolmantim/release-drafter-test-project/pull/3) 
                 * Add big feature (https://github.com/toolmantim/release-drafter-test-project/pull/2) 
                 * Add alien technology (https://github.com/toolmantim/release-drafter-test-project/pull/1)
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -1386,6 +1555,8 @@ describe('release-drafter', () => {
                 ## ⚙️ Under the Hood
 
                 * Update dependencies (https://github.com/toolmantim/release-drafter-test-project/pull/4)
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -1430,7 +1601,9 @@ describe('release-drafter', () => {
             (body) => {
               expect(body).toMatchInlineSnapshot(`
                 Object {
-                  "body": "Placeholder with example. Automatically calculated values are next major=3.0.0 (major=3, minor=0, patch=0), minor=2.1.0 (major=2, minor=1, patch=0), patch=2.0.1 (major=2, minor=0, patch=1)",
+                  "body": "Placeholder with example. Automatically calculated values are next major=3.0.0 (major=3, minor=0, patch=0), minor=2.1.0 (major=2, minor=1, patch=0), patch=2.0.1 (major=2, minor=0, patch=1)
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                ",
                   "draft": true,
                   "make_latest": "true",
                   "name": "v2.0.1 (Code name: Placeholder)",
@@ -1472,7 +1645,9 @@ describe('release-drafter', () => {
             (body) => {
               expect(body).toMatchInlineSnapshot(`
                 Object {
-                  "body": "Placeholder with example. Automatically calculated values are next major=3.0 (major=3, minor=0, patch=0), minor=2.1 (major=2, minor=1, patch=0), patch=2.0 (major=2, minor=0, patch=1)",
+                  "body": "Placeholder with example. Automatically calculated values are next major=3.0 (major=3, minor=0, patch=0), minor=2.1 (major=2, minor=1, patch=0), patch=2.0 (major=2, minor=0, patch=1)
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                ",
                   "draft": true,
                   "make_latest": "true",
                   "name": "v2.1 (Code name: Placeholder)",
@@ -1514,7 +1689,9 @@ describe('release-drafter', () => {
             (body) => {
               expect(body).toMatchInlineSnapshot(`
                 Object {
-                  "body": "Placeholder with example. Automatically calculated values are next major=3 (major=3, minor=0, patch=0), minor=2 (major=2, minor=1, patch=0), patch=2 (major=2, minor=0, patch=1)",
+                  "body": "Placeholder with example. Automatically calculated values are next major=3 (major=3, minor=0, patch=0), minor=2 (major=2, minor=1, patch=0), patch=2 (major=2, minor=0, patch=1)
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                ",
                   "draft": true,
                   "make_latest": "true",
                   "name": "v3 (Code name: Placeholder)",
@@ -1560,6 +1737,8 @@ describe('release-drafter', () => {
                 Object {
                   "body": "This is at top
                 This is the template in the middle
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -1603,6 +1782,8 @@ describe('release-drafter', () => {
                 Object {
                   "body": "This is the template in the middle
                 This is at bottom
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -1647,6 +1828,8 @@ describe('release-drafter', () => {
                   "body": "This is at top
                 This is the template in the middle
                 This is at bottom
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -1690,7 +1873,9 @@ describe('release-drafter', () => {
             (body) => {
               expect(body).toMatchInlineSnapshot(`
                 Object {
-                  "body": "This is at topThis is the template in the middleThis is at bottom",
+                  "body": "This is at topThis is the template in the middleThis is at bottom
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                ",
                   "draft": true,
                   "make_latest": "true",
                   "name": "v2.1.0",
@@ -1737,6 +1922,8 @@ describe('release-drafter', () => {
               expect(body).toMatchInlineSnapshot(`
                 Object {
                   "body": "I AM AWESOME_mockenv_strips_newline_and_trailing_spaces_This is the template in the middle
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -1803,6 +1990,8 @@ describe('release-drafter', () => {
                   ## ⚙️ Under the Hood
 
                   * Update dependencies (https://github.com/toolmantim/release-drafter-test-project/pull/4)
+
+                  <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                   ",
                     "draft": true,
                     "make_latest": "true",
@@ -1872,6 +2061,8 @@ describe('release-drafter', () => {
 
                   * Update Mongoose to 5.5.4 (https://github.com/toolmantim/release-drafter-test-project/pull/9) 
                   * Update Express to 4.16.4 (https://github.com/toolmantim/release-drafter-test-project/pull/9)
+
+                  <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                   ",
                     "draft": true,
                     "make_latest": "true",
@@ -1937,6 +2128,8 @@ describe('release-drafter', () => {
                   ## ⚙️ Under the Hood
 
                   * Update dependencies (https://github.com/toolmantim/release-drafter-test-project/pull/14)
+
+                  <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                   ",
                     "draft": true,
                     "make_latest": "true",
@@ -1999,6 +2192,8 @@ describe('release-drafter', () => {
                   ## ⚙️ Under the Hood
 
                   * Update dependencies (https://github.com/toolmantim/release-drafter-test-project/pull/14)
+
+                  <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                   ",
                     "draft": true,
                     "make_latest": "true",
@@ -2075,6 +2270,8 @@ describe('release-drafter', () => {
                   * Update Mongoose to 5.5.4 (https://github.com/toolmantim/release-drafter-test-project/pull/4) 
                   * Update Express to 4.16.4 (https://github.com/toolmantim/release-drafter-test-project/pull/4) 
                   </details>
+
+                  <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                   ",
                     "draft": true,
                     "make_latest": "true",
@@ -2128,6 +2325,8 @@ describe('release-drafter', () => {
                   "body": "# What's Changed
 
                 * No changes
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -2193,6 +2392,8 @@ describe('release-drafter', () => {
                 ## ⚙️ Under the Hood
 
                 * Update dependencies (https://github.com/toolmantim/release-drafter-test-project/pull/4)
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -2248,6 +2449,8 @@ describe('release-drafter', () => {
                 "body": "# What's Changed
 
               * No changes
+
+              <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
               ",
                 "draft": true,
                 "make_latest": "true",
@@ -2302,6 +2505,8 @@ describe('release-drafter', () => {
                 "body": "# What's Changed
 
               * No changes
+
+              <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
               ",
                 "draft": true,
                 "make_latest": "true",
@@ -2370,6 +2575,8 @@ describe('release-drafter', () => {
               ## ⚙️ Under the Hood
 
               * Update dependencies (https://github.com/toolmantim/release-drafter-test-project/pull/4)
+
+              <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
               ",
                 "draft": true,
                 "make_latest": "true",
@@ -2421,6 +2628,8 @@ describe('release-drafter', () => {
               Object {
                 "body": "# What's Changed
               * No changes
+
+              <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
               ",
                 "draft": true,
                 "make_latest": "true",
@@ -2592,6 +2801,8 @@ describe('release-drafter', () => {
             expect(body).toMatchInlineSnapshot(`
               Object {
                 "body": "# There's new stuff!
+
+              <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
               ",
                 "draft": true,
                 "make_latest": "true",
@@ -2615,6 +2826,43 @@ describe('release-drafter', () => {
       expect(getConfigScope.isDone()).toBe(true)
 
       expect.assertions(2)
+
+      restoreEnvironment()
+    })
+
+    it('loads config from GITHUB_REF_NAME when running in GitHub Actions', async () => {
+      let restoreEnvironment = mockedEnv({
+        GITHUB_ACTIONS: 'true',
+        GITHUB_REF_NAME: 'feature-branch',
+        'INPUT_CONFIG-NAME': 'config-name-input.yml',
+      })
+
+      const getConfigScope = nock('https://api.github.com')
+        .get(
+          '/repos/toolmantim/release-drafter-test-project/contents/.github%2Fconfig-name-input.yml'
+        )
+        .query({ ref: 'feature-branch' })
+        .reply(200, configFixture('config-name-input.yml'))
+
+      nock('https://api.github.com')
+        .post('/graphql', (body) =>
+          body.query.includes('query findCommitsWithAssociatedPullRequests')
+        )
+        .reply(200, graphqlCommitsNoPRsPayload)
+
+      nock('https://api.github.com')
+        .get('/repos/toolmantim/release-drafter-test-project/releases')
+        .query(true)
+        .reply(200, [releasePayload])
+        .post('/repos/toolmantim/release-drafter-test-project/releases')
+        .reply(200, releasePayload)
+
+      await probot.receive({
+        name: 'push',
+        payload: pushPayload,
+      })
+
+      expect(getConfigScope.isDone()).toBe(true)
 
       restoreEnvironment()
     })
@@ -2681,7 +2929,13 @@ describe('release-drafter', () => {
       .post(
         '/repos/toolmantim/release-drafter-test-project/releases',
         (body) => {
-          expect(body).toMatchObject(expectedBody)
+          // Append the deterministic admin timestamp to the expected body
+          const expected = { ...expectedBody }
+          if (expected.body) {
+            expected.body +=
+              '\n<!-- Release drafted at 2024-12-31 4:00pm Pacific -->\n'
+          }
+          expect(body).toMatchObject(expected)
           return true
         }
       )
@@ -2976,6 +3230,8 @@ describe('release-drafter', () => {
                 ## Previous release
 
 
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -3033,6 +3289,8 @@ describe('release-drafter', () => {
                 ## Previous release
 
                 v2.0.0
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -3088,6 +3346,8 @@ describe('release-drafter', () => {
                 ## Previous release
 
 
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -3141,6 +3401,8 @@ describe('release-drafter', () => {
                 ## Previous release
 
                 v2.0.0
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -3194,6 +3456,8 @@ describe('release-drafter', () => {
                   "body": "## Previous release
 
                 static-tag-prefix-v2.1.4-RC3
+
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
                 ",
                   "draft": true,
                   "make_latest": "true",
@@ -3207,6 +3471,90 @@ describe('release-drafter', () => {
             }
           )
           .reply(200, alteredReleasePayload)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect.assertions(1)
+      })
+
+      it('renders release-family template variables for prefixed tags', async () => {
+        getConfigMock('config-with-release-family-template-vars.yml')
+        const alteredReleasePayload = {
+          ...releasePayload,
+          tag_name: 'static-tag-prefix-v2.1.4',
+        }
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsNoPRsPayload)
+
+        nock('https://api.github.com')
+          .get('/repos/toolmantim/release-drafter-test-project/releases')
+          .query(true)
+          .reply(200, [alteredReleasePayload])
+          .post(
+            '/repos/toolmantim/release-drafter-test-project/releases',
+            (body) => {
+              expect(body).toMatchObject({
+                body:
+                  'Prefix: static-tag-prefix-v\n' +
+                  'Resolved tag: static-tag-prefix-v2.1.5\n' +
+                  'Major tag: static-tag-prefix-v2\n' +
+                  'Releases: https://github.com/toolmantim/release-drafter-test-project/releases?q=tag:static-tag-prefix-v2\n' +
+                  'Compare: https://github.com/toolmantim/release-drafter-test-project/compare/static-tag-prefix-v2.1.4...static-tag-prefix-v2.1.5\n' +
+                  '\n<!-- Release drafted at 2024-12-31 4:00pm Pacific -->\n',
+                name: 'static-tag-prefix-v2.1.5 🌈',
+                tag_name: 'static-tag-prefix-v2.1.5',
+              })
+              return true
+            }
+          )
+          .reply(200, alteredReleasePayload)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect.assertions(1)
+      })
+
+      it('renders release-family template variables for unprefixed v tags', async () => {
+        getConfigMock('config-with-unprefixed-release-family-template-vars.yml')
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsNoPRsPayload)
+
+        nock('https://api.github.com')
+          .get('/repos/toolmantim/release-drafter-test-project/releases')
+          .query(true)
+          .reply(200, [releasePayload])
+          .post(
+            '/repos/toolmantim/release-drafter-test-project/releases',
+            (body) => {
+              expect(body).toMatchObject({
+                body:
+                  'Prefix: v\n' +
+                  'Resolved tag: v2.0.1\n' +
+                  'Major tag: v2\n' +
+                  'Releases: https://github.com/toolmantim/release-drafter-test-project/releases?q=tag:v2\n' +
+                  'Compare: https://github.com/toolmantim/release-drafter-test-project/compare/v2.0.0...v2.0.1\n' +
+                  '\n<!-- Release drafted at 2024-12-31 4:00pm Pacific -->\n',
+                name: 'v2.0.1 🌈',
+                tag_name: 'v2.0.1',
+              })
+              return true
+            }
+          )
+          .reply(200, releasePayload)
 
         await probot.receive({
           name: 'push',
@@ -3239,7 +3587,9 @@ describe('release-drafter', () => {
             (body) => {
               expect(body).toMatchInlineSnapshot(`
                 Object {
-                  "body": "dummy",
+                  "body": "dummy
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                ",
                   "draft": true,
                   "make_latest": "true",
                   "name": "v2.1.0",
@@ -3281,7 +3631,9 @@ describe('release-drafter', () => {
             (body) => {
               expect(body).toMatchInlineSnapshot(`
                 Object {
-                  "body": "dummy",
+                  "body": "dummy
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                ",
                   "draft": true,
                   "make_latest": "true",
                   "name": "v2.1.0",
@@ -3323,7 +3675,9 @@ describe('release-drafter', () => {
             (body) => {
               expect(body).toMatchInlineSnapshot(`
                 Object {
-                  "body": "dummy",
+                  "body": "dummy
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                ",
                   "draft": true,
                   "make_latest": "true",
                   "name": "v2.1.0",
@@ -3365,7 +3719,9 @@ describe('release-drafter', () => {
             (body) => {
               expect(body).toMatchInlineSnapshot(`
                 Object {
-                  "body": "dummy",
+                  "body": "dummy
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                ",
                   "draft": true,
                   "make_latest": "true",
                   "name": "v2.1.0",
@@ -3408,7 +3764,9 @@ describe('release-drafter', () => {
             (body) => {
               expect(body).toMatchInlineSnapshot(`
                 Object {
-                  "body": "dummy",
+                  "body": "dummy
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                ",
                   "draft": true,
                   "make_latest": "true",
                   "name": "v2.1.0",
@@ -3453,7 +3811,9 @@ describe('release-drafter', () => {
             (body) => {
               expect(body).toMatchInlineSnapshot(`
                 Object {
-                  "body": "dummy",
+                  "body": "dummy
+                <!-- Release drafted at 2024-12-31 4:00pm Pacific -->
+                ",
                   "draft": true,
                   "make_latest": "true",
                   "name": "v2.1.0",
@@ -3473,6 +3833,743 @@ describe('release-drafter', () => {
         })
 
         expect.assertions(1)
+      })
+    })
+
+    describe('with not-ready input', () => {
+      it('prepends default banner when not-ready is true', async () => {
+        let restoreEnvironment = mockedEnv({
+          'INPUT_NOT-READY': 'true',
+        })
+
+        getConfigMock()
+
+        nock('https://api.github.com')
+          .get(
+            '/repos/toolmantim/release-drafter-test-project/releases?per_page=100'
+          )
+          .reply(200, [releasePayload])
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsMergeCommit)
+
+        nock('https://api.github.com')
+          .post(
+            '/repos/toolmantim/release-drafter-test-project/releases',
+            (body) => {
+              expect(body.body).toMatch(/^> \[!CAUTION]/)
+              expect(body.body).toContain('> **NOT READY FOR PUBLISHING**')
+              expect(body.body).toContain(
+                '> This release draft is still being prepared. Do not publish until this banner is removed.'
+              )
+              expect(body.body).toContain('<!-- Release drafted at')
+              return true
+            }
+          )
+          .reply(200, releasePayload)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect.assertions(4)
+
+        restoreEnvironment()
+      })
+
+      it('renders the active workflow run URL in the banner when running in GitHub Actions', async () => {
+        let restoreEnvironment = mockedEnv({
+          'INPUT_NOT-READY': 'true',
+          GITHUB_SERVER_URL: 'https://github.com',
+          GITHUB_REPOSITORY: 'toolmantim/release-drafter-test-project',
+          GITHUB_RUN_ID: '123456789',
+        })
+
+        getConfigMock()
+
+        nock('https://api.github.com')
+          .get(
+            '/repos/toolmantim/release-drafter-test-project/releases?per_page=100'
+          )
+          .reply(200, [releasePayload])
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsMergeCommit)
+
+        nock('https://api.github.com')
+          .post(
+            '/repos/toolmantim/release-drafter-test-project/releases',
+            (body) => {
+              expect(body.body).toContain('> **NOT READY FOR PUBLISHING**')
+              expect(body.body).toContain(
+                '> [View the workflow run preparing this release](https://github.com/toolmantim/release-drafter-test-project/actions/runs/123456789)'
+              )
+              return true
+            }
+          )
+          .reply(200, releasePayload)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect.assertions(2)
+
+        restoreEnvironment()
+      })
+
+      it('omits the run URL line when not running in GitHub Actions', async () => {
+        let restoreEnvironment = mockedEnv({
+          'INPUT_NOT-READY': 'true',
+        })
+
+        getConfigMock()
+
+        nock('https://api.github.com')
+          .get(
+            '/repos/toolmantim/release-drafter-test-project/releases?per_page=100'
+          )
+          .reply(200, [releasePayload])
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsMergeCommit)
+
+        nock('https://api.github.com')
+          .post(
+            '/repos/toolmantim/release-drafter-test-project/releases',
+            (body) => {
+              expect(body.body).toContain('> **NOT READY FOR PUBLISHING**')
+              expect(body.body).not.toContain(
+                'View the workflow run preparing this release'
+              )
+              return true
+            }
+          )
+          .reply(200, releasePayload)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect.assertions(2)
+
+        restoreEnvironment()
+      })
+
+      it('prepends custom banner when not-ready is a custom string', async () => {
+        let restoreEnvironment = mockedEnv({
+          'INPUT_NOT-READY': 'Assets are still being uploaded. Please wait.',
+        })
+
+        getConfigMock()
+
+        nock('https://api.github.com')
+          .get(
+            '/repos/toolmantim/release-drafter-test-project/releases?per_page=100'
+          )
+          .reply(200, [releasePayload])
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsMergeCommit)
+
+        nock('https://api.github.com')
+          .post(
+            '/repos/toolmantim/release-drafter-test-project/releases',
+            (body) => {
+              expect(body.body).toContain('> **NOT READY FOR PUBLISHING**')
+              expect(body.body).toContain(
+                '> Assets are still being uploaded. Please wait.'
+              )
+              return true
+            }
+          )
+          .reply(200, releasePayload)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect.assertions(2)
+
+        restoreEnvironment()
+      })
+
+      it('does not add banner when not-ready is false', async () => {
+        let restoreEnvironment = mockedEnv({
+          'INPUT_NOT-READY': 'false',
+        })
+
+        getConfigMock()
+
+        nock('https://api.github.com')
+          .get(
+            '/repos/toolmantim/release-drafter-test-project/releases?per_page=100'
+          )
+          .reply(200, [releasePayload])
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsMergeCommit)
+
+        nock('https://api.github.com')
+          .post(
+            '/repos/toolmantim/release-drafter-test-project/releases',
+            (body) => {
+              expect(body.body).not.toContain('NOT READY FOR PUBLISHING')
+              expect(body.body).not.toContain('[!CAUTION]')
+              expect(body.body).toContain('<!-- Release drafted at')
+              return true
+            }
+          )
+          .reply(200, releasePayload)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect.assertions(3)
+
+        restoreEnvironment()
+      })
+
+      it('does not add banner when not-ready is empty', async () => {
+        getConfigMock()
+
+        nock('https://api.github.com')
+          .get(
+            '/repos/toolmantim/release-drafter-test-project/releases?per_page=100'
+          )
+          .reply(200, [releasePayload])
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsMergeCommit)
+
+        nock('https://api.github.com')
+          .post(
+            '/repos/toolmantim/release-drafter-test-project/releases',
+            (body) => {
+              expect(body.body).not.toContain('NOT READY FOR PUBLISHING')
+              return true
+            }
+          )
+          .reply(200, releasePayload)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect.assertions(1)
+      })
+    })
+
+    describe('with prepared-release-id input', () => {
+      it('finalizes by fetching the release directly by id and updating it, bypassing list discovery', async () => {
+        let restoreEnvironment = mockedEnv({
+          'INPUT_PREPARED-RELEASE-ID': '11691725',
+        })
+
+        getConfigMock()
+
+        // The list read is used only for `lastRelease`; it contains NO draft
+        // (and a different id), proving finalize does not depend on it.
+        const publishedRelease = {
+          ...releasePayload,
+          id: 999,
+          draft: false,
+        }
+
+        nock('https://api.github.com')
+          .get('/repos/toolmantim/release-drafter-test-project/releases')
+          .query(true)
+          .reply(200, [publishedRelease])
+
+        // Strongly consistent point-read resolves the just-created draft.
+        nock('https://api.github.com')
+          .get(
+            '/repos/toolmantim/release-drafter-test-project/releases/11691725'
+          )
+          .reply(200, releaseDrafterFixture)
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsMergeCommit)
+
+        nock('https://api.github.com')
+          .patch(
+            '/repos/toolmantim/release-drafter-test-project/releases/11691725',
+            (body) => {
+              expect(body.draft).toBe(true)
+              return true
+            }
+          )
+          .reply(200, releaseDrafterFixture)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect.assertions(1)
+
+        restoreEnvironment()
+      })
+
+      it('falls back to list-based discovery when prepared-release-id does not resolve', async () => {
+        let restoreEnvironment = mockedEnv({
+          'INPUT_PREPARED-RELEASE-ID': '424242',
+        })
+
+        getConfigMock()
+
+        nock('https://api.github.com')
+          .get('/repos/toolmantim/release-drafter-test-project/releases')
+          .query(true)
+          .reply(200, [releaseDrafterFixture])
+
+        // Point-read 404s -> action warns and keeps the draft found via the list.
+        nock('https://api.github.com')
+          .get('/repos/toolmantim/release-drafter-test-project/releases/424242')
+          .reply(404, {})
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsMergeCommit)
+
+        nock('https://api.github.com')
+          .patch(
+            '/repos/toolmantim/release-drafter-test-project/releases/11691725',
+            (body) => {
+              expect(body.draft).toBe(true)
+              return true
+            }
+          )
+          .reply(200, releaseDrafterFixture)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect.assertions(1)
+
+        restoreEnvironment()
+      })
+
+      it('warns but still finalizes when an ignored input (commitish) is set alongside prepared-release-id', async () => {
+        // `commitish` is the subtle case: it flows through updateConfigFromInput
+        // and would otherwise shift the commit range used to regenerate the
+        // changelog. Neutralizing it keeps the prepared release authoritative.
+        let restoreEnvironment = mockedEnv({
+          'INPUT_PREPARED-RELEASE-ID': '11691725',
+          INPUT_COMMITISH: 'refs/heads/some-other-branch',
+        })
+        const setFailedSpy = jest
+          .spyOn(core, 'setFailed')
+          .mockImplementation(() => {})
+        const warningSpy = jest
+          .spyOn(core, 'warning')
+          .mockImplementation(() => {})
+
+        getConfigMock()
+
+        nock('https://api.github.com')
+          .get('/repos/toolmantim/release-drafter-test-project/releases')
+          .query(true)
+          .reply(200, [{ ...releasePayload, id: 999, draft: false }])
+
+        nock('https://api.github.com')
+          .get(
+            '/repos/toolmantim/release-drafter-test-project/releases/11691725'
+          )
+          .reply(200, releaseDrafterFixture)
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) => {
+            if (
+              !body.query.includes(
+                'query findCommitsWithAssociatedPullRequests'
+              )
+            ) {
+              return false
+            }
+            // Proves neutralization: the injected commitish must NOT drive the
+            // commit range used to regenerate the changelog. If it leaked
+            // through updateConfigFromInput, targetCommitish would be it.
+            expect(body.variables.targetCommitish).not.toBe(
+              'refs/heads/some-other-branch'
+            )
+            return true
+          })
+          .reply(200, graphqlCommitsMergeCommit)
+
+        nock('https://api.github.com')
+          .patch(
+            '/repos/toolmantim/release-drafter-test-project/releases/11691725'
+          )
+          .reply(200, releaseDrafterFixture)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        // The ignored input is warned about, naming it, but the run does not fail.
+        expect(warningSpy).toHaveBeenCalledWith(
+          expect.stringContaining('commitish')
+        )
+        expect(setFailedSpy).not.toHaveBeenCalled()
+        expect.assertions(3)
+
+        warningSpy.mockRestore()
+        setFailedSpy.mockRestore()
+        restoreEnvironment()
+      })
+
+      it('does not warn when allow-major-bumps is unset (action has no default)', async () => {
+        // `allow-major-bumps` has no default in action.yml, so an unset input
+        // arrives as undefined and must not be reported as ignored — otherwise
+        // every real prepared-release-id finalize would warn spuriously.
+        let restoreEnvironment = mockedEnv({
+          'INPUT_PREPARED-RELEASE-ID': '11691725',
+        })
+        const setFailedSpy = jest
+          .spyOn(core, 'setFailed')
+          .mockImplementation(() => {})
+        const warningSpy = jest
+          .spyOn(core, 'warning')
+          .mockImplementation(() => {})
+
+        getConfigMock()
+
+        nock('https://api.github.com')
+          .get('/repos/toolmantim/release-drafter-test-project/releases')
+          .query(true)
+          .reply(200, [{ ...releasePayload, id: 999, draft: false }])
+
+        nock('https://api.github.com')
+          .get(
+            '/repos/toolmantim/release-drafter-test-project/releases/11691725'
+          )
+          .reply(200, releaseDrafterFixture)
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsMergeCommit)
+
+        nock('https://api.github.com')
+          .patch(
+            '/repos/toolmantim/release-drafter-test-project/releases/11691725',
+            (body) => {
+              expect(body.draft).toBe(true)
+              return true
+            }
+          )
+          .reply(200, releaseDrafterFixture)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect(warningSpy).not.toHaveBeenCalled()
+        expect(setFailedSpy).not.toHaveBeenCalled()
+        expect.assertions(3)
+
+        warningSpy.mockRestore()
+        setFailedSpy.mockRestore()
+        restoreEnvironment()
+      })
+
+      it('warns but still finalizes when allow-major-bumps=true is set alongside prepared-release-id', async () => {
+        let restoreEnvironment = mockedEnv({
+          'INPUT_PREPARED-RELEASE-ID': '11691725',
+          'INPUT_ALLOW-MAJOR-BUMPS': 'true',
+        })
+        const setFailedSpy = jest
+          .spyOn(core, 'setFailed')
+          .mockImplementation(() => {})
+        const warningSpy = jest
+          .spyOn(core, 'warning')
+          .mockImplementation(() => {})
+
+        getConfigMock()
+
+        nock('https://api.github.com')
+          .get('/repos/toolmantim/release-drafter-test-project/releases')
+          .query(true)
+          .reply(200, [{ ...releasePayload, id: 999, draft: false }])
+
+        nock('https://api.github.com')
+          .get(
+            '/repos/toolmantim/release-drafter-test-project/releases/11691725'
+          )
+          .reply(200, releaseDrafterFixture)
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsMergeCommit)
+
+        nock('https://api.github.com')
+          .patch(
+            '/repos/toolmantim/release-drafter-test-project/releases/11691725'
+          )
+          .reply(200, releaseDrafterFixture)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect(warningSpy).toHaveBeenCalledWith(
+          expect.stringContaining('allow-major-bumps')
+        )
+        expect(setFailedSpy).not.toHaveBeenCalled()
+        expect.assertions(2)
+
+        warningSpy.mockRestore()
+        setFailedSpy.mockRestore()
+        restoreEnvironment()
+      })
+    })
+
+    describe('with resolved SHA pinning', () => {
+      it('pins the release target_commitish to GITHUB_SHA and outputs resolved-sha', async () => {
+        const sha = '1496a1f82f32f240f7cbe1a42eb0b0c7a06a5093'
+        let restoreEnvironment = mockedEnv({
+          GITHUB_ACTIONS: 'true',
+          GITHUB_SHA: sha,
+        })
+        const setOutputSpy = jest
+          .spyOn(core, 'setOutput')
+          .mockImplementation(() => {})
+
+        getConfigMock()
+
+        // Existing draft discovered via the list; it will be updated in place.
+        nock('https://api.github.com')
+          .get('/repos/toolmantim/release-drafter-test-project/releases')
+          .query(true)
+          .reply(200, [releaseDrafterFixture])
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsMergeCommit)
+
+        // The release is pinned to the exact commit that triggered the run.
+        nock('https://api.github.com')
+          .patch(
+            '/repos/toolmantim/release-drafter-test-project/releases/11691725',
+            (body) => {
+              expect(body.target_commitish).toBe(sha)
+              return true
+            }
+          )
+          .reply(200, releaseDrafterFixture)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect(setOutputSpy).toHaveBeenCalledWith('resolved-sha', sha)
+        expect.assertions(2)
+
+        restoreEnvironment()
+      })
+
+      it('reuses the finalize target release\u2019s frozen SHA over GITHUB_SHA', async () => {
+        const frozenSha = 'ca068ecaa5373b170c571b3da6155b30b78ef481'
+        const headSha = '1496a1f82f32f240f7cbe1a42eb0b0c7a06a5093'
+        let restoreEnvironment = mockedEnv({
+          'INPUT_PREPARED-RELEASE-ID': '11691725',
+          GITHUB_ACTIONS: 'true',
+          GITHUB_SHA: headSha,
+        })
+        const setOutputSpy = jest
+          .spyOn(core, 'setOutput')
+          .mockImplementation(() => {})
+
+        getConfigMock()
+
+        // List is consulted only for `lastRelease`.
+        nock('https://api.github.com')
+          .get('/repos/toolmantim/release-drafter-test-project/releases')
+          .query(true)
+          .reply(200, [releasePayload])
+
+        // Point-read returns the release the earlier pass froze to `frozenSha`.
+        nock('https://api.github.com')
+          .get(
+            '/repos/toolmantim/release-drafter-test-project/releases/11691725'
+          )
+          .reply(200, {
+            ...releaseDrafterFixture,
+            target_commitish: frozenSha,
+          })
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsMergeCommit)
+
+        // Finalize re-pins to the frozen SHA, not the run's HEAD SHA.
+        nock('https://api.github.com')
+          .patch(
+            '/repos/toolmantim/release-drafter-test-project/releases/11691725',
+            (body) => {
+              expect(body.target_commitish).toBe(frozenSha)
+              return true
+            }
+          )
+          .reply(200, releaseDrafterFixture)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect(setOutputSpy).toHaveBeenCalledWith('resolved-sha', frozenSha)
+        expect.assertions(2)
+
+        restoreEnvironment()
+      })
+
+      it('does not pin (or output resolved-sha) when filter-by-commitish is enabled', async () => {
+        const sha = '1496a1f82f32f240f7cbe1a42eb0b0c7a06a5093'
+        let restoreEnvironment = mockedEnv({
+          GITHUB_ACTIONS: 'true',
+          GITHUB_SHA: sha,
+        })
+        const setOutputSpy = jest
+          .spyOn(core, 'setOutput')
+          .mockImplementation(() => {})
+
+        getConfigMock('config-filter-by-commitish.yml')
+
+        nock('https://api.github.com')
+          .get('/repos/toolmantim/release-drafter-test-project/releases')
+          .query(true)
+          .reply(200, [releaseDrafterFixture])
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsMergeCommit)
+
+        // The release keeps its branch ref — pinning a SHA would break
+        // branch-name matching on later `filter-by-commitish` runs.
+        nock('https://api.github.com')
+          .patch(
+            '/repos/toolmantim/release-drafter-test-project/releases/11691725',
+            (body) => {
+              expect(/^[\da-f]{40}$/i.test(body.target_commitish)).toBe(false)
+              return true
+            }
+          )
+          .reply(200, releaseDrafterFixture)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect(setOutputSpy).not.toHaveBeenCalledWith(
+          'resolved-sha',
+          expect.anything()
+        )
+        expect.assertions(2)
+
+        restoreEnvironment()
+      })
+
+      it('still pins on a prepared-release-id finalize even when filter-by-commitish is enabled', async () => {
+        const sha = '1496a1f82f32f240f7cbe1a42eb0b0c7a06a5093'
+        let restoreEnvironment = mockedEnv({
+          'INPUT_PREPARED-RELEASE-ID': '11691725',
+          GITHUB_ACTIONS: 'true',
+          GITHUB_SHA: sha,
+        })
+        const setOutputSpy = jest
+          .spyOn(core, 'setOutput')
+          .mockImplementation(() => {})
+
+        getConfigMock('config-filter-by-commitish.yml')
+
+        nock('https://api.github.com')
+          .get('/repos/toolmantim/release-drafter-test-project/releases')
+          .query(true)
+          .reply(200, [releaseDrafterFixture])
+
+        // Point-read target is still on its branch ref (an earlier
+        // filter-by-commitish pass didn't freeze it).
+        nock('https://api.github.com')
+          .get(
+            '/repos/toolmantim/release-drafter-test-project/releases/11691725'
+          )
+          .reply(200, releaseDrafterFixture)
+
+        nock('https://api.github.com')
+          .post('/graphql', (body) =>
+            body.query.includes('query findCommitsWithAssociatedPullRequests')
+          )
+          .reply(200, graphqlCommitsMergeCommit)
+
+        // prepared-release-id targets the release deterministically, so filter-by-commitish
+        // is moot for it — the pin is applied rather than suppressed.
+        nock('https://api.github.com')
+          .patch(
+            '/repos/toolmantim/release-drafter-test-project/releases/11691725',
+            (body) => {
+              expect(body.target_commitish).toBe(sha)
+              return true
+            }
+          )
+          .reply(200, releaseDrafterFixture)
+
+        await probot.receive({
+          name: 'push',
+          payload: pushPayload,
+        })
+
+        expect(setOutputSpy).toHaveBeenCalledWith('resolved-sha', sha)
+        expect.assertions(2)
+
+        restoreEnvironment()
       })
     })
   })

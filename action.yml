@@ -11,6 +11,7 @@ inputs:
     description: |
       If your workflow requires multiple release-drafter configs it be helpful to override the config-name.
       The config should still be located inside `.github` as that's where we are looking for config files.
+      In GitHub Actions, config files are loaded from the running ref (`GITHUB_REF_NAME`).
     required: false
     default: 'release-drafter.yml'
   name:
@@ -78,8 +79,18 @@ inputs:
     default: ''
   change-template:
     description: |
-      The template for each changelog entry. Supports placeholders like $TITLE, $URL, $SHA, $NUMBER, $AUTHOR.
+      The template for each changelog entry. Supports placeholders like $TITLE, $URL, $SHA, $NUMBER, $AUTHOR, $SCOPE.
+      $SCOPE is rendered using scope-template when a scope is present, or an empty string when absent.
       This will override any `change-template` specified in your config file.
+    required: false
+    default: ''
+  scope-template:
+    description: |
+      The template for rendering the $SCOPE placeholder in change-template. Only rendered when a scope is present.
+      Inside this template, $SCOPE is the raw lowercase scope value (e.g., "registry", "cli, mcp").
+      Multi-scopes are normalized with spaces (e.g., "cli,mcp" becomes "cli, mcp").
+      When no scope is present, the entire scope-template is skipped and $SCOPE in change-template resolves to "".
+      Default is '' (disabled). Examples: '$SCOPE: ', '[$SCOPE] ', '$SCOPE/ '.
     required: false
     default: ''
   template:
@@ -143,12 +154,14 @@ inputs:
   allow-major-bumps:
     description: |
       A boolean indicating whether to allow automatic major version bumps.
-      When false (default), breaking changes will only bump the minor version,
-      following "marketing-aware" semver semantics. When true, breaking changes
-      will trigger a major version bump according to standard semver rules.
+      When false, breaking changes will only bump the minor version, following
+      "marketing-aware" semver semantics. When true, breaking changes will
+      trigger a major version bump according to standard semver rules. When left
+      unset, the behavior defers to the repo config's
+      `version-resolver.no-auto-major`, which itself defaults to the
+      marketing-aware (minor-only) behavior.
       Note: Pre-1.0 versions always bump minor for breaking changes regardless of this setting.
     required: false
-    default: 'false'
   attach-files:
     description: |
       Files to attach to the draft release as assets. Accepts a single file path,
@@ -164,6 +177,34 @@ inputs:
       Requires GITHUB_TOKEN with contents: write permission.
     required: false
     default: ''
+  prepared-release-id:
+    description: |
+      The numeric ID of an already-prepared release to finalize, as emitted by
+      the `id` output of a previous (`not-ready`) invocation.
+
+      When set, the action fetches that release directly by ID (a strongly
+      consistent point-read) and updates it in place, bypassing list-based
+      draft discovery. This is the durable way to finalize a draft created by
+      an earlier step: it is immune to the eventual consistency of the
+      list-releases endpoint, which can otherwise cause a just-created draft to
+      be missed and a duplicate release to be created. (The list endpoint is
+      still consulted to compute the previous release for the changelog.)
+
+      The prepared release is the source of truth: its version, tag, prerelease
+      state, and pinned target commit are reused as-is rather than recomputed,
+      so the finalize can't drift if another release is published between the
+      steps. Because of this, inputs that would recompute or re-select those
+      values are ignored (a no-op) when set alongside `prepared-release-id`, and
+      the action emits a warning naming them: `version`, `tag`, `commitish`,
+      `base-ref-override`, `base-version-override`, `prerelease`,
+      `prerelease-identifier`, and `allow-major-bumps`. (The `filter-by-commitish`
+      config option is likewise ignored on this path.)
+
+      Recommended for the two-step (not-ready -> finalize) pattern: capture
+      `id` from the first invocation and pass it here on the finalize call —
+      that is all you need; the release carries everything else.
+    required: false
+    default: ''
   reset-files:
     description: |
       Controls whether existing release assets are deleted before uploading new ones.
@@ -173,6 +214,27 @@ inputs:
           otherwise keep them.
     required: false
     default: 'auto'
+  not-ready:
+    description: |
+      When truthy, prepends a visible "NOT READY" banner to the release body,
+      signaling to administrators that the draft should not be published yet.
+      Accepts 'true' for a default warning message, or a custom string that
+      will be shown as the banner message.
+      Set to 'false' (or omit) to remove the banner.
+
+      Usage patterns:
+
+        A. Third-party asset attacher (e.g. GoReleaser):
+          1. Run with `not-ready: true` to create/update the draft with a WIP banner.
+          2. (Attach assets via third-party action.)
+          3. Run without `not-ready` to regenerate the draft (banner removed).
+
+        B. Release-drafter-managed uploads:
+          1. Run with `not-ready: true` to create the draft with a WIP banner.
+          2. (Build assets via custom steps.)
+          3. Run with `attach-files` (without `not-ready`) to attach assets and finalize.
+    required: false
+    default: ''
 outputs:
   id:
     description: The ID of the release that was created or updated.
@@ -194,3 +256,24 @@ outputs:
     description: The next patch version number, with 'v' prefix removed (if applicable).
   resolved-version:
     description: The next resolved version number, based on semantic commit types, with 'v' prefix removed (if applicable).
+  resolved-sha:
+    description: |
+      The exact commit SHA this run evaluated and pinned the release to — a
+      fixed, point-in-time reference to the target branch's tip at run time.
+
+      Set by default on every pass (dry-run/calculate, create draft, and
+      finalize), so downstream build, packaging, and inspection steps can check
+      out this exact commit and stay in lockstep with the release even if the
+      branch moves afterwards. The resolved SHA is, in priority order: the SHA
+      frozen by an earlier pass (on a `prepared-release-id` finalize), an explicit
+      `commitish` when it is itself a SHA, or `GITHUB_SHA` (the triggering
+      commit) on the default path.
+
+      The only exceptions — where the release deliberately keeps its branch ref
+      instead — are when you explicitly override the ref with a branch
+      `commitish`, when `filter-by-commitish` is enabled (that feature matches
+      releases by branch name, so a SHA would break it), or in local-git mode.
+      The `filter-by-commitish` exception does not apply on a `prepared-release-id`
+      finalize: that release is targeted by a deterministic point-read, so
+      commitish-based selection is moot and the pin is still applied. Outputs
+      are only emitted when running in GitHub Actions.

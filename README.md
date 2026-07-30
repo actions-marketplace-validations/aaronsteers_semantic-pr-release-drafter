@@ -17,7 +17,8 @@ Besides the change from label-based to commit-based release logic, this fork add
 7. 🔒 **Version Preservation** - Respects manually-set draft release versions. If you set a draft to `v2.0.0`, the action will never bump it backwards. Prerelease identifiers (like `-beta`, `-rc.1`) are preserved exactly. See [Version Preservation](#version-preservation).
 8. 🎯 **Scope-Based Categories** - Group changes by commit scope (e.g., all `sentry` changes together) in addition to commit type. Supports AND logic when combining scopes and types. See [Scope-Based Categories](#scope-based-categories).
 9. 📊 **Display Order Control** - Decouple category evaluation order from display order. Categories are evaluated top-to-bottom but can be displayed in any order using `display-order`. See [Display Order](#display-order).
-10. 🔤 **Sentence-Case Titles** - Automatically normalizes commit titles to sentence case for consistent, professional-looking release notes.
+10. 📦 **Monorepo Release Support** - Use package-specific configs, `tag-prefix`, and `include-paths` to draft independent releases from one repository. See [Monorepo Package Releases](#monorepo-package-releases).
+11. 🔤 **Sentence-Case Titles** - Automatically normalizes commit titles to sentence case for consistent, professional-looking release notes.
 
 ### Other Changes
 
@@ -33,6 +34,12 @@ This fork DROPS all support for:
 - **Auto-labeler** - Auto-labeling is no longer supported.
 - **Label-based version resolver** - Version is determined by conventional-commit `type` properties, not labels.
 - **Label-based categorization** - Categories are determined by conventional-commit `scope` and `type` properties, not labels.
+
+## How to Release
+
+For a step-by-step guide on publishing releases in repos that use this action, see **[How to Release](docs/releasing.md)**.
+
+We recommend linking to this guide from your repo's `CONTRIBUTING.md` so contributors know how the release process works.
 
 ## Recommended Repo Configuration
 
@@ -94,6 +101,7 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -136,6 +144,7 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -153,8 +162,8 @@ jobs:
             $CHANGES
 
             ---
-
-            **Full Changelog**: https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...v$RESOLVED_VERSION
+          footer: |
+            _See also: [Full Release Notes ($RESOLVED_MAJOR_TAG.x family)](https://github.com/$OWNER/$REPOSITORY/releases?q=tag:$RESOLVED_MAJOR_TAG) | [Full Changelog ($PREVIOUS_TAG...$RESOLVED_TAG)](https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...$RESOLVED_TAG)_
           categories: |
             - title: 'Breaking Changes'
               commit-types:
@@ -214,37 +223,196 @@ template: |
 
 Note: Version resolution and categorization are handled automatically based on semantic commit types. No labels or version-resolver configuration needed.
 
+### Monorepo Package Releases
+
+For monorepos with independently versioned packages, run one release-drafter invocation per package. The recommended pattern is:
+
+1. Use a package-specific config file for each package.
+2. Keep the existing project on the repository's existing tags, such as `v1.2.3`, if it already has release history.
+3. Use slash-delimited tag namespaces for added packages, such as `dummy-project-a/v1.2.3` and `dummy-project-b/v4.5.6`.
+4. Set each prefixed package config's `tag-prefix` to the matching namespace, such as `dummy-project-a/v`. Omit `tag-prefix` for the existing unprefixed project.
+5. Set each config's `include-paths` to the package directory plus any shared files that should trigger that package's release notes.
+6. Use a GitHub Actions matrix to invoke the action once per package.
+
+Example config for an existing project that keeps unprefixed tags:
+
+```yaml
+name-template: v$RESOLVED_VERSION
+tag-template: v$RESOLVED_VERSION
+template: |
+  $CHANGES
+
+  ---
+footer: |
+  _See also: [Full Release Notes ($RESOLVED_MAJOR_TAG.x family)](https://github.com/$OWNER/$REPOSITORY/releases?q=tag:$RESOLVED_MAJOR_TAG) | [Full Changelog ($PREVIOUS_TAG...$RESOLVED_TAG)](https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...$RESOLVED_TAG)_
+change-template: '* $TITLE (#$NUMBER)'
+category-template: '## $TITLE'
+categories:
+  - title: Existing Project Features
+    commit-scopes:
+      - existing-project
+    commit-types:
+      - feat
+  - title: Existing Project Fixes
+    commit-scopes:
+      - existing-project
+    commit-types:
+      - fix
+include-paths:
+  - packages/existing-project
+  - packages/shared
+  - .github/release-drafter.yml
+```
+
+Example config for an added package with prefixed tags:
+
+```yaml
+name-template: dummy-project-a v$RESOLVED_VERSION
+tag-template: dummy-project-a/v$RESOLVED_VERSION
+tag-prefix: dummy-project-a/v
+latest: 'false'
+template: |
+  $CHANGES
+
+  ---
+footer: |
+  _See also: [Full Release Notes ($RESOLVED_MAJOR_TAG.x family)](https://github.com/$OWNER/$REPOSITORY/releases?q=tag:$RESOLVED_MAJOR_TAG) | [Full Changelog ($PREVIOUS_TAG...$RESOLVED_TAG)](https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...$RESOLVED_TAG)_
+change-template: '* $TITLE (#$NUMBER)'
+category-template: '## $TITLE'
+categories:
+  - title: Dummy Project A Features
+    commit-scopes:
+      - dummy-project-a
+    commit-types:
+      - feat
+  - title: Dummy Project A Fixes
+    commit-scopes:
+      - dummy-project-a
+    commit-types:
+      - fix
+include-paths:
+  - packages/dummy-project-a
+  - packages/shared
+  - .github/release-drafter-dummy-project-a.yml
+```
+
+Example matrix workflow:
+
+```yaml
+name: Release Drafter
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  draft-release:
+    name: Draft release (${{ matrix.package.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - name: existing-project
+            config-name: release-drafter.yml
+          - name: dummy-project-a
+            config-name: release-drafter-dummy-project-a.yml
+          - name: dummy-project-b
+            config-name: release-drafter-dummy-project-b.yml
+
+    steps:
+      - uses: aaronsteers/semantic-pr-release-drafter@v1
+        with:
+          config-name: ${{ matrix.package.config-name }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+```
+
+The [`dummy-project`](dummy-project/) directory contains fixture configs for one existing unprefixed project and two prefixed packages. Real GitHub Actions workflows and release-drafter config files must live under the repository root `.github` directory. In GitHub API mode, file-based configs must be committed to the default branch under root `.github`; branch-dispatched workflows can load configs from the selected branch. This repository keeps active copies of the dummy configs in root `.github` for the post-merge release-draft workflow, and CI copies the `dummy-project` fixture configs into a temporary root `.github` directory before running dry-run E2E smoke tests.
+
+#### Filtering package releases in GitHub
+
+GitHub's Releases UI does not automatically group releases by tag namespace. To filter to one package's releases, type a tag query that exactly matches the package's tag prefix and includes at least the major-version precision you want to see. Release templates can use `$RESOLVED_MAJOR_TAG` to generate that query automatically.
+
+```text
+tag:dummy-project-a/v0
+```
+
+You can also give maintainers and users a pre-filtered URL:
+
+```text
+https://github.com/aaronsteers/semantic-pr-release-drafter/releases?q=tag:dummy-project-a/v0
+```
+
+For discoverability, add a `## Release Notes` section to the repository README and link each monorepo subproject to the filtered Releases view for its current major version:
+
+```markdown
+## Release Notes
+
+| Project          | Release notes                                                                          |
+| ---------------- | -------------------------------------------------------------------------------------- |
+| Existing Project | [v1 releases](https://github.com/your-org/your-repo/releases?q=tag:v1)                 |
+| Dummy Project A  | [v0 releases](https://github.com/your-org/your-repo/releases?q=tag:dummy-project-a/v0) |
+| Dummy Project B  | [v0 releases](https://github.com/your-org/your-repo/releases?q=tag:dummy-project-b/v0) |
+```
+
+#### How `include-paths` works
+
+`include-paths` is a positive selection list. A commit is included when it modified at least one configured file or directory path. Directory entries match files under that directory. Negated paths such as `!packages/dummy-project-a` are not supported.
+
+In normal GitHub API mode, the action asks GitHub GraphQL for commits touching each configured path using `history(path: ...)`, then intersects those commit IDs with the commits considered for the release. In local dry-run mode, used by integration tests, the action runs `git log` to find candidate commits and `git diff-tree --name-only` for each commit to apply the same positive path selection locally.
+
+Because negation is not supported, use explicit selection when adding a package to an existing repository:
+
+```yaml
+# .github/release-drafter.yml keeps existing v1.2.3 tags and selects only the existing project.
+include-paths:
+  - packages/existing-project
+  - packages/shared
+
+# .github/release-drafter-dummy-project-a.yml uses dummy-project-a/v1.2.3 tags and selects only dummy project A.
+tag-prefix: dummy-project-a/v
+include-paths:
+  - packages/dummy-project-a
+  - packages/shared
+```
+
 ## Configuration Options
 
 The following options can be set in your `.github/release-drafter.yml` file or passed as inline action inputs (see [Inline Configuration](#inline-configuration-recommended)):
 
-| Key                        | Required | Description                                                                                                                                                                        |
-| -------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `template`                 | Required | The template for the body of the draft release. Use [template variables](#template-variables) to insert values.                                                                    |
-| `header`                   | Optional | Will be prepended to `template`. Use [template variables](#template-variables) to insert values.                                                                                   |
-| `footer`                   | Optional | Will be appended to `template`. Use [template variables](#template-variables) to insert values.                                                                                    |
-| `category-template`        | Optional | The template to use for each category. Use [category template variables](#category-template-variables) to insert values. Default: `"## $TITLE"`.                                   |
-| `name-template`            | Optional | The template for the name of the draft release. For example: `"v$NEXT_PATCH_VERSION"`.                                                                                             |
-| `tag-template`             | Optional | The template for the tag of the draft release. For example: `"v$NEXT_PATCH_VERSION"`.                                                                                              |
-| `tag-prefix`               | Optional | A known prefix used to filter release tags. For matching tags, this prefix is stripped before attempting to parse the version. Default: `""`                                       |
-| `version-template`         | Optional | The template to use when calculating the next version number for the release. Useful for projects that don't use semantic versioning. Default: `"$MAJOR.$MINOR.$PATCH"`            |
-| `change-template`          | Optional | The template to use for each merged pull request. Use [change template variables](#change-template-variables) to insert values. Default: `"* $TITLE (#$NUMBER) @$AUTHOR"`.         |
-| `change-title-escapes`     | Optional | Characters to escape in `$TITLE` when inserting into `change-template` so that they are not interpreted as Markdown format characters. Default: `""`                               |
-| `no-changes-template`      | Optional | The template to use for when there’s no changes. Default: `"* No changes"`.                                                                                                        |
-| `references`               | Optional | The references to listen for configuration updates to `.github/release-drafter.yml`. Refer to [References](#references) to learn more about this                                   |
-| `categories`               | Optional | Categorize pull requests using commit types. Refer to [Categorize Changes](#categorize-changes) to learn more about this option.                                                   |
-| `exclude-contributors`     | Optional | Exclude specific usernames from the generated `$CONTRIBUTORS` variable. Refer to [Exclude Contributors](#exclude-contributors) to learn more about this option.                    |
-| `include-pre-releases`     | Optional | Include pre releases as "full" releases when drafting release notes. Default: `false`.                                                                                             |
-| `no-contributors-template` | Optional | The template to use for `$CONTRIBUTORS` when there's no contributors to list. Default: `"No contributors"`.                                                                        |
-| `replacers`                | Optional | Search and replace content in the generated changelog body. Refer to [Replacers](#replacers) to learn more about this option.                                                      |
-| `sort-by`                  | Optional | Sort changelog by merged_at or title. Can be one of: `merged_at`, `title`. Default: `merged_at`.                                                                                   |
-| `sort-direction`           | Optional | Sort changelog in ascending or descending order. Can be one of: `ascending`, `descending`. Default: `descending`.                                                                  |
-| `prerelease`               | Optional | Mark the draft release as pre-release. Default `false`.                                                                                                                            |
-| `latest`                   | Optional | Mark the release as latest. Only works for published releases. Can be one of: `true`, `false`, `legacy`. Default `true`.                                                           |
-| `version-resolver`         | Optional | Adjust the `$RESOLVED_VERSION` variable using labels. Refer to [Version Resolver](#version-resolver) to learn more about this                                                      |
-| `commitish`                | Optional | The release target, i.e. branch or commit it should point to. Default: the ref that release-drafter runs for, e.g. `refs/heads/master` if configured to run on pushes to `master`. |
-| `filter-by-commitish`      | Optional | Filter previous releases to consider only those with the target matching `commitish`. Default: `false`.                                                                            |
-| `include-paths`            | Optional | Restrict pull requests included in the release notes to only the pull requests that modified any of the paths in this array. Supports files and directories. Default: `[]`         |
+| Key                        | Required | Description                                                                                                                                                                                                                                              |
+| -------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `template`                 | Required | The template for the body of the draft release. Use [template variables](#template-variables) to insert values.                                                                                                                                          |
+| `header`                   | Optional | Will be prepended to `template`. Use [template variables](#template-variables) to insert values.                                                                                                                                                         |
+| `footer`                   | Optional | Will be appended to `template`. Use [template variables](#template-variables) to insert values.                                                                                                                                                          |
+| `category-template`        | Optional | The template to use for each category. Use [category template variables](#category-template-variables) to insert values. Default: `"## $TITLE"`.                                                                                                         |
+| `name-template`            | Optional | The template for the name of the draft release. For example: `"v$NEXT_PATCH_VERSION"`.                                                                                                                                                                   |
+| `tag-template`             | Optional | The template for the tag of the draft release. For example: `"v$NEXT_PATCH_VERSION"`.                                                                                                                                                                    |
+| `tag-prefix`               | Optional | A known prefix used to filter release tags. For matching tags, this prefix is stripped before attempting to parse the version. Default: `""`                                                                                                             |
+| `version-template`         | Optional | The template to use when calculating the next version number for the release. Useful for projects that don't use semantic versioning. Default: `"$MAJOR.$MINOR.$PATCH"`                                                                                  |
+| `change-template`          | Optional | The template to use for each merged pull request. Use [change template variables](#change-template-variables) to insert values. Default: `"* $TITLE (#$NUMBER) @$AUTHOR"`.                                                                               |
+| `change-title-escapes`     | Optional | Characters to escape in `$TITLE` when inserting into `change-template` so that they are not interpreted as Markdown format characters. Default: `""`                                                                                                     |
+| `no-changes-template`      | Optional | The template to use for when there’s no changes. Default: `"* No changes"`.                                                                                                                                                                              |
+| `references`               | Optional | The references to listen for configuration updates to `.github/release-drafter.yml`. Refer to [References](#references) to learn more about this                                                                                                         |
+| `categories`               | Optional | Categorize pull requests using commit types. Refer to [Categorize Changes](#categorize-changes) to learn more about this option.                                                                                                                         |
+| `exclude-contributors`     | Optional | Exclude specific usernames from the generated `$CONTRIBUTORS` variable. Refer to [Exclude Contributors](#exclude-contributors) to learn more about this option.                                                                                          |
+| `include-pre-releases`     | Optional | Include pre releases as "full" releases when drafting release notes. Default: `false`.                                                                                                                                                                   |
+| `no-contributors-template` | Optional | The template to use for `$CONTRIBUTORS` when there's no contributors to list. Default: `"No contributors"`.                                                                                                                                              |
+| `replacers`                | Optional | Search and replace content in the generated changelog body. Refer to [Replacers](#replacers) to learn more about this option.                                                                                                                            |
+| `sort-by`                  | Optional | Sort changelog by merged_at or title. Can be one of: `merged_at`, `title`. Default: `merged_at`.                                                                                                                                                         |
+| `sort-direction`           | Optional | Sort changelog in ascending or descending order. Can be one of: `ascending`, `descending`. Default: `descending`.                                                                                                                                        |
+| `prerelease`               | Optional | Mark the draft release as pre-release. Default `false`.                                                                                                                                                                                                  |
+| `latest`                   | Optional | Controls GitHub's "Set as latest release" option for created or updated releases. Can be one of: `true`, `false`, `legacy`. Default `true`; use `false` for package-scoped drafts that should not become the repository's latest release when published. |
+| `version-resolver`         | Optional | Adjust the `$RESOLVED_VERSION` variable using labels. Refer to [Version Resolver](#version-resolver) to learn more about this                                                                                                                            |
+| `commitish`                | Optional | The release target, i.e. branch or commit it should point to. Default: the ref that release-drafter runs for, e.g. `refs/heads/master` if configured to run on pushes to `master`.                                                                       |
+| `filter-by-commitish`      | Optional | Filter previous releases to consider only those with the target matching `commitish`. Default: `false`.                                                                                                                                                  |
+| `include-paths`            | Optional | Restrict pull requests included in the release notes to only the pull requests that modified any of the paths in this array. Supports files and directories, but not negation. Default: `[]`                                                             |
 
 Release Drafter also supports [Probot Config](https://github.com/probot/probot-config), if you want to store your configuration files in a central repository. This allows you to share configurations between projects, and create a organization-wide configuration file by creating a repository named `.github` with the file `.github/release-drafter.yml`.
 
@@ -252,13 +420,16 @@ Release Drafter also supports [Probot Config](https://github.com/probot/probot-c
 
 You can use any of the following variables in your `template`, `header` and `footer`:
 
-| Variable        | Description                                                                                                           |
-| --------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `$CHANGES`      | The markdown list of pull requests that have been merged.                                                             |
-| `$CONTRIBUTORS` | A comma separated list of contributors to this release (pull request authors, commit authors, and commit committers). |
-| `$PREVIOUS_TAG` | The previous releases’s tag.                                                                                          |
-| `$REPOSITORY`   | Current Repository                                                                                                    |
-| `$OWNER`        | Current Repository Owner                                                                                              |
+| Variable              | Description                                                                                                               |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `$CHANGES`            | The markdown list of pull requests that have been merged.                                                                 |
+| `$CONTRIBUTORS`       | A comma separated list of contributors to this release (pull request authors, commit authors, and commit committers).     |
+| `$PREVIOUS_TAG`       | The previous releases’s tag.                                                                                              |
+| `$REPOSITORY`         | Current Repository.                                                                                                       |
+| `$OWNER`              | Current Repository Owner.                                                                                                 |
+| `$TAG_PREFIX`         | The effective tag prefix from configured `tag-prefix` or derived from `tag-template`, such as `v` or `dummy-project-a/v`. |
+| `$RESOLVED_TAG`       | The resolved tag for the release after rendering `tag-template`.                                                          |
+| `$RESOLVED_MAJOR_TAG` | The effective tag prefix plus the resolved major version, such as `v1` or `dummy-project-a/v0`.                           |
 
 ## Category Template Variables
 
@@ -300,6 +471,8 @@ Version bumps are automatically determined based on semantic commit types:
 - **Breaking changes** (`feat!:`, `fix!:`, or commits with `BREAKING CHANGE:` in the body) - see below
 
 The `$RESOLVED_VERSION` variable reflects the calculated next version based on these rules.
+
+When `tag-prefix` is omitted, Release Drafter derives an effective tag prefix from the literal text before the first template variable in `tag-template`. For the default `tag-template: v$RESOLVED_VERSION`, the effective `$TAG_PREFIX` is `v`, so release selection and `$RESOLVED_MAJOR_TAG` stay scoped to unprefixed `v*` releases. Set `tag-prefix` explicitly for monorepo packages, such as `dummy-project-a/v`.
 
 ### Marketing-Aware Semver (Default Behavior)
 
@@ -684,6 +857,99 @@ In some cases, you may need to resolve the version string before building. In su
       dist/*.whl
 ```
 
+## Safe Release Workflow (`not-ready`)
+
+Use the `not-ready` input to prevent admins from prematurely publishing a draft while assets are still being prepared. The `not-ready` input accepts `'true'` (default banner) or a custom string (used as the banner message). When set, a visible `> [!CAUTION]` banner is prepended to the release body.
+
+When running in GitHub Actions, the banner also links to the active workflow run (`$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID`) so admins can jump straight to the run that is preparing the release. The link is added automatically for both the default and custom banner messages. It requires `$GITHUB_REPOSITORY` and `$GITHUB_RUN_ID` (`$GITHUB_SERVER_URL` defaults to `https://github.com`), so it is omitted when those are unavailable (e.g. running locally).
+
+Since each run regenerates the body from scratch, calling the action without `not-ready` automatically removes the banner.
+
+> [!IMPORTANT]
+> When splitting the work across two invocations (create the draft, build, then
+> finalize), pass just one output from the first call to the finalize call:
+>
+> `prepared-release-id: ${{ steps.<id>.outputs.id }}` — targets that exact
+> release via a strongly consistent point-read and updates it in place. Do
+> **not** rely on the finalize call re-discovering the draft from `version`/`tag`
+> alone: the list-releases API is eventually consistent, so a draft created
+> seconds earlier can be missing from the list read by the next step, causing
+> the action to create a **duplicate** draft.
+>
+> That is all you need. The prepared release is the source of truth, so the
+> finalize reuses the version, tag, prerelease state, and pinned target commit
+> that the first call froze — nothing can drift if another release is published
+> between the two steps. Because those values come from the release, the inputs
+> that would recompute them (`version`, `tag`, `commitish`, `base-ref-override`,
+> `base-version-override`, `prerelease`, `prerelease-identifier`,
+> `allow-major-bumps`) are **ignored** when set alongside `prepared-release-id` —
+> the action emits a warning naming them and continues, taking their values from
+> the prepared release.
+
+### Pattern A: Third-party asset attacher
+
+```yaml
+# Step 1: Create draft with WIP banner
+- name: Create draft (not ready)
+  id: not-ready-draft
+  uses: aaronsteers/semantic-pr-release-drafter@main
+  env:
+    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  with:
+    not-ready: true
+
+# Step 2: Attach assets via third-party action (e.g. GoReleaser)
+- uses: goreleaser/goreleaser-action@v5
+  ...
+
+# Step 3: Regenerate draft without banner — ready to publish
+- name: Finalize draft
+  uses: aaronsteers/semantic-pr-release-drafter@main
+  env:
+    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  with:
+    # Target the exact release from step 1 (point-read by ID). The release is
+    # the source of truth, so version/tag/prerelease/commit all come from it.
+    prepared-release-id: ${{ steps.not-ready-draft.outputs.id }}
+```
+
+### Pattern B: Release-drafter-managed uploads
+
+```yaml
+# Step 1: Create draft with WIP banner
+- name: Create draft (not ready)
+  id: not-ready-draft
+  uses: aaronsteers/semantic-pr-release-drafter@main
+  env:
+    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  with:
+    not-ready: true
+
+# Step 2: Build assets
+- run: build-artifacts --version=${{ steps.not-ready-draft.outputs.resolved-version }}
+
+# Step 3: Attach assets and finalize (no not-ready = banner removed)
+- name: Attach assets and finalize
+  uses: aaronsteers/semantic-pr-release-drafter@main
+  env:
+    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  with:
+    # Target the exact release from step 1 (point-read by ID). The release is
+    # the source of truth, so version/tag/prerelease/commit all come from it.
+    prepared-release-id: ${{ steps.not-ready-draft.outputs.id }}
+    attach-files: dist/*.whl
+```
+
+### Admin Timestamp
+
+Every draft release body includes a hidden HTML comment with provenance metadata:
+
+```html
+<!-- Release drafted at 2025-01-15 4:00pm Pacific from https://github.com/owner/repo/commit/abc123 -->
+```
+
+This is invisible in the rendered release notes but visible when editing the raw markdown, helping administrators verify when the draft was last updated and which commit was used.
+
 ## Action Inputs
 
 See [action.yml](action.yml) for the full list of supported inputs and their descriptions.
@@ -704,6 +970,46 @@ The action sets the following outputs which can be used in subsequent workflow s
 | `major_version`    | Major part of resolved version by [Version Resolver](#version-resolver), e.g. `6`. |
 | `minor_version`    | Minor part of resolved version by [Version Resolver](#version-resolver), e.g. `3`. |
 | `patch_version`    | Patch part of resolved version by [Version Resolver](#version-resolver), e.g. `1`. |
+| `resolved-sha`     | The exact commit SHA this run evaluated and pinned the release to (see below).     |
+
+### `resolved-sha` — the point-in-time commit pin
+
+By default, every pass emits `resolved-sha`: the concrete commit SHA it
+evaluated and pinned the release's `target_commitish` to. It's the tip of the
+target branch at run time, frozen so it can't drift. The only exceptions —
+where the release deliberately keeps its branch ref instead — are when you
+explicitly override the ref with a branch `commitish`, when `filter-by-commitish`
+is enabled (that feature matches releases by branch name, so a SHA would break
+it), or in local-git mode.
+
+This closes a race in multi-step release flows. A run can take minutes, and
+`main` may move in between — so a naive second invocation could walk a different
+commit range, compute a different version/changelog, and finalize a release that
+no longer matches the artifacts built from the first pass. Because the release is
+pinned to a SHA (and a `prepared-release-id` finalize reuses that same SHA),
+every pass stays locked to one snapshot.
+
+Downstream build/packaging/inspection steps should consume it to stay in
+lockstep with the release:
+
+```yaml
+- uses: aaronsteers/semantic-pr-release-drafter@v2
+  id: draft
+  with:
+    not-ready: true
+- uses: actions/checkout@v4
+  with:
+    # Build against the exact commit the draft was evaluated at.
+    ref: ${{ steps.draft.outputs.resolved-sha }}
+```
+
+> [!NOTE]
+> Pinning means a published release's `target_commitish` REST field reads as a
+> SHA rather than a branch name. This is provenance only — the tag name, release
+> page, assets, and the frozen tag→commit that consumers actually use are all
+> unchanged. To opt out and keep branch behavior, pass an explicit `commitish`
+> (e.g. `commitish: main`); pinning is also skipped automatically when
+> `filter-by-commitish` is enabled.
 
 ## Developing
 

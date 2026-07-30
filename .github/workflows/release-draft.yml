@@ -12,9 +12,24 @@ permissions:
 jobs:
   update_release_draft:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        release:
+          - name: semantic-pr-release-drafter
+            config-name: release-drafter.yml
+          - name: dummy-project/dummy-project-a
+            config-name: release-drafter-dummy-project-a.yml
+          - name: dummy-project/dummy-project-b
+            config-name: release-drafter-dummy-project-b.yml
+    name: Draft release (${{ matrix.release.name }})
     steps:
+      - uses: actions/checkout@v4
+
       # Use local action (dogfooding)
-      - uses: aaronsteers/semantic-pr-release-drafter@main
+      - uses: ./
+        with:
+          config-name: ${{ matrix.release.config-name }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         # The following config is commented out because it now matches the defaults.
@@ -26,8 +41,8 @@ jobs:
         #     $CHANGES
         #
         #     ---
-        #
-        #     **Full Changelog**: https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...v$RESOLVED_VERSION
+        #   footer: |
+        #     _See also: [Full Release Notes ($RESOLVED_MAJOR_TAG.x family)](https://github.com/$OWNER/$REPOSITORY/releases?q=tag:$RESOLVED_MAJOR_TAG) | [Full Changelog ($PREVIOUS_TAG...$RESOLVED_TAG)](https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...$RESOLVED_TAG)_
         #   change-template: '* $TITLE ($URL) $SHA'
         #   categories: |
         #     - title: '⚠️ Breaking Changes'

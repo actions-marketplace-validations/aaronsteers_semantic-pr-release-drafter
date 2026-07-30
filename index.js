@@ -2,6 +2,7 @@ const { getConfig } = require('./lib/config')
 const { isTriggerableReference } = require('./lib/triggerable-reference')
 const {
   findReleases,
+  getReleaseById,
   generateReleaseInfo,
   createRelease,
   updateRelease,
@@ -20,6 +21,7 @@ const {
   resolveFiles,
   deleteAllReleaseAssets,
 } = require('./lib/assets')
+const { getEffectiveTagPrefix } = require('./lib/tag-prefix')
 const semver = require('semver')
 
 module.exports = (app, { getRouter }) => {
@@ -31,6 +33,16 @@ module.exports = (app, { getRouter }) => {
 
   const drafter = async (context) => {
     const input = getInput()
+
+    const ignoredPreparedReleaseInputs =
+      neutralizeIgnoredPreparedReleaseInputs(input)
+    if (ignoredPreparedReleaseInputs.length > 0) {
+      core.warning(
+        `prepared-release-id is set, so the following input(s) are ignored ` +
+          `(no-op) and will not affect this run: ` +
+          `${ignoredPreparedReleaseInputs.join(', ')}.`
+      )
+    }
 
     const config = await getConfig({
       context,
@@ -50,25 +62,36 @@ module.exports = (app, { getRouter }) => {
       return
     }
 
-    const targetCommitish = config.commitish || ref
+    let targetCommitish = config.commitish || ref
+    const hasExplicitCommitish = Boolean(config.commitish)
 
     const {
       'filter-by-commitish': filterByCommitish,
       'include-pre-releases': includePreReleases,
       'prerelease-identifier': preReleaseIdentifier,
-      'tag-prefix': tagPrefix,
       latest,
       prerelease,
     } = config
+    const tagPrefix = getEffectiveTagPrefix(config)
 
     const shouldIncludePreReleases = Boolean(
       includePreReleases || preReleaseIdentifier
     )
 
-    const { localGitRoot, baseRefOverride, baseVersionOverride } = input
+    const {
+      localGitRoot,
+      baseRefOverride,
+      baseVersionOverride,
+      preparedReleaseId,
+    } = input
 
     // Local git mode: use git log instead of GitHub API
     let draftRelease, lastRelease, commits, mergedPullRequests
+    // The already-prepared release resolved via `prepared-release-id`, when the
+    // finalize pass targets an earlier `not-ready` draft by its id.
+    let preparedRelease = null
+    // The concrete, point-in-time commit SHA this run evaluated/pinned to.
+    let resolvedSha
 
     if (localGitRoot) {
       log({
@@ -89,6 +112,7 @@ module.exports = (app, { getRouter }) => {
       const localGitResult = findCommitsFromLocalGit({
         localGitRoot,
         baseRef: baseRefOverride,
+        includePaths: config['include-paths'],
         context,
       })
       commits = localGitResult.commits
@@ -104,6 +128,42 @@ module.exports = (app, { getRouter }) => {
       })
       draftRelease = releasesResult.draftRelease
       lastRelease = releasesResult.lastRelease
+
+      if (preparedReleaseId) {
+        // Durable finalize path: when a `prepared-release-id` is supplied (the
+        // `id` output of an earlier `not-ready` invocation), resolve the target
+        // release by ID via a strongly consistent point-read. This bypasses
+        // list-based draft discovery, which is eventually consistent and can
+        // miss a just-created draft — causing a duplicate release.
+        const targetedRelease = await getReleaseById({
+          context,
+          releaseId: preparedReleaseId,
+        })
+        if (targetedRelease) {
+          draftRelease = targetedRelease
+          preparedRelease = targetedRelease
+        } else {
+          core.warning(
+            `prepared-release-id "${preparedReleaseId}" did not resolve to an existing release; ` +
+              `falling back to list-based discovery.`
+          )
+        }
+      }
+
+      // Resolve a fixed, point-in-time commit SHA and pin the release to it, so
+      // the commit set, version, changelog, and eventual tag all correspond to
+      // exactly what this run evaluated — immune to the default branch moving
+      // between invocations (e.g. between a `not-ready` pass and its finalize).
+      const pinnedSha = resolveTargetSha({
+        targetCommitish,
+        hasExplicitCommitish,
+        filterByCommitish,
+        finalizeRelease: preparedRelease,
+      })
+      if (pinnedSha) {
+        resolvedSha = pinnedSha
+        targetCommitish = pinnedSha
+      }
 
       const commitsResult = await findCommitsWithAssociatedPullRequests({
         context,
@@ -138,8 +198,16 @@ module.exports = (app, { getRouter }) => {
       message: `Processing ${sortedMergedPullRequests.length} merged pull requests`,
     })
 
-    const { shouldDraft, version, tag, name, dryRun, attachFiles, resetFiles } =
-      input
+    const {
+      shouldDraft,
+      version,
+      tag,
+      name,
+      dryRun,
+      attachFiles,
+      resetFiles,
+      notReady,
+    } = input
 
     let shouldResetFiles
     if (resetFiles === 'true') {
@@ -153,7 +221,7 @@ module.exports = (app, { getRouter }) => {
     // Separate explicit user input from draft release version:
     // - overrideVersion: explicit user input via action arg (always wins, skips calculations)
     // - draftVersion: extracted from draft release (acts as floor vs computed version)
-    const overrideVersion = version
+    let overrideVersion = version
     let draftVersion
 
     if (draftRelease) {
@@ -204,6 +272,24 @@ module.exports = (app, { getRouter }) => {
       }
     }
 
+    // On a `prepared-release-id` finalize the targeted release is the source of
+    // truth: reuse the version, tag, and prerelease state frozen by the earlier
+    // pass rather than recomputing them (recomputing could drift if a release
+    // landed in between). Inputs that would recompute these are neutralized with
+    // a warning (see neutralizeIgnoredPreparedReleaseInputs), so nothing here is
+    // overridden.
+    let effectiveTag = tag
+    let effectiveIsPreRelease = prerelease
+    if (preparedRelease) {
+      if (draftVersion) {
+        overrideVersion = draftVersion
+      }
+      if (preparedRelease.tag_name) {
+        effectiveTag = preparedRelease.tag_name
+      }
+      effectiveIsPreRelease = Boolean(preparedRelease.prerelease)
+    }
+
     const releaseInfo = generateReleaseInfo({
       context,
       commits,
@@ -212,13 +298,41 @@ module.exports = (app, { getRouter }) => {
       mergedPullRequests: sortedMergedPullRequests,
       overrideVersion,
       draftVersion,
-      tag,
+      tag: effectiveTag,
       name,
-      isPreRelease: prerelease,
+      isPreRelease: effectiveIsPreRelease,
       latest,
       shouldDraft,
       targetCommitish,
     })
+
+    // Apply not-ready banner when truthy
+    if (notReady) {
+      const bannerMessage =
+        typeof notReady === 'string'
+          ? notReady
+          : 'This release draft is still being prepared. Do not publish until this banner is removed.'
+      const runUrl = getWorkflowRunUrl()
+      const runUrlLine = runUrl
+        ? `>\n> [View the workflow run preparing this release](${runUrl})\n`
+        : ''
+      releaseInfo.body =
+        `> [!CAUTION]\n` +
+        `> **NOT READY FOR PUBLISHING**\n` +
+        `>\n` +
+        `> ${bannerMessage}\n` +
+        runUrlLine +
+        `\n` +
+        releaseInfo.body
+    }
+
+    // Append hidden admin metadata comment (Pacific time + commit link)
+    const pacificTimestamp = formatPacificTimestamp(new Date())
+    const commitUrl = getCommitUrl()
+    releaseInfo.body +=
+      `\n<!-- Release drafted at ${pacificTimestamp}` +
+      (commitUrl ? ` from ${commitUrl}` : '') +
+      ` -->\n`
 
     // In dry-run mode, skip creating/updating releases but still set outputs
     if (dryRun) {
@@ -256,7 +370,7 @@ module.exports = (app, { getRouter }) => {
       }
 
       if (runnerIsActions()) {
-        setDryRunOutput(releaseInfo)
+        setDryRunOutput(releaseInfo, resolvedSha)
       }
       return
     }
@@ -300,7 +414,7 @@ module.exports = (app, { getRouter }) => {
     }
 
     if (runnerIsActions()) {
-      setActionOutput(createOrUpdateReleaseResponse, releaseInfo)
+      setActionOutput(createOrUpdateReleaseResponse, releaseInfo, resolvedSha)
     }
   }
 
@@ -317,6 +431,7 @@ function getInput() {
     shouldDraft: core.getInput('publish').toLowerCase() !== 'true',
     version: core.getInput('version') || undefined,
     tag: core.getInput('tag') || undefined,
+    preparedReleaseId: core.getInput('prepared-release-id') || undefined,
     name: core.getInput('name') || undefined,
     dryRun: core.getInput('dry-run').toLowerCase() === 'true',
     localGitRoot: core.getInput('local-git-root') || undefined,
@@ -333,11 +448,45 @@ function getInput() {
     latest: core.getInput('latest')?.toLowerCase() || undefined,
     attachFiles: core.getInput('attach-files') || undefined,
     resetFiles: core.getInput('reset-files').toLowerCase() || 'auto',
+    notReady: parseNotReadyInput(core.getInput('not-ready')),
     allowMajorBumps:
       core.getInput('allow-major-bumps') !== ''
         ? core.getInput('allow-major-bumps').toLowerCase() === 'true'
         : undefined,
   }
+}
+
+/**
+ * `prepared-release-id` finalizes an already-prepared release: its version,
+ * tag, prerelease state, and target commit are the frozen source of truth. Any
+ * input that would recompute or re-select those values (or shift the commit
+ * range used to regenerate the changelog, e.g. `commitish`) must be a no-op on
+ * this path. Rather than failing (which would force callers to reason about
+ * which inputs are set by default vs. explicitly), this *neutralizes* those
+ * inputs in place so they genuinely can't affect config merging or downstream
+ * resolution, and returns their names so the caller can warn. Clearing them
+ * (rather than only warning) is what makes the no-op real — otherwise they
+ * would still flow through `updateConfigFromInput`. (`filter-by-commitish` is a
+ * repo config-file option, not an action input, so it is handled where the
+ * release is targeted.) Returns the names of the neutralized inputs, or `[]`
+ * when `prepared-release-id` is not set.
+ */
+function neutralizeIgnoredPreparedReleaseInputs(input) {
+  if (!input.preparedReleaseId) return []
+  const ignored = [
+    ['version', 'version'],
+    ['tag', 'tag'],
+    ['commitish', 'commitish'],
+    ['base-ref-override', 'baseRefOverride'],
+    ['base-version-override', 'baseVersionOverride'],
+    ['prerelease', 'prerelease'],
+    ['prerelease-identifier', 'preReleaseIdentifier'],
+    ['allow-major-bumps', 'allowMajorBumps'],
+  ].filter(([, key]) => input[key] !== undefined)
+  for (const [, key] of ignored) {
+    input[key] = undefined
+  }
+  return ignored.map(([name]) => name)
 }
 
 /**
@@ -379,7 +528,8 @@ function updateConfigFromInput(config, input) {
 
 function setActionOutput(
   releaseResponse,
-  { body, resolvedVersion, majorVersion, minorVersion, patchVersion }
+  { body, resolvedVersion, majorVersion, minorVersion, patchVersion },
+  resolvedSha
 ) {
   const {
     data: {
@@ -400,26 +550,144 @@ function setActionOutput(
   if (majorVersion) core.setOutput('major-version', majorVersion)
   if (minorVersion) core.setOutput('minor-version', minorVersion)
   if (patchVersion) core.setOutput('patch-version', patchVersion)
+  if (resolvedSha) core.setOutput('resolved-sha', resolvedSha)
   core.setOutput('body', body)
 }
 
 /**
  * Set outputs for dry-run mode (no release created/updated)
  */
-function setDryRunOutput({
-  body,
-  resolvedVersion,
-  majorVersion,
-  minorVersion,
-  patchVersion,
-  tag,
-  name,
-}) {
+function setDryRunOutput(
+  {
+    body,
+    resolvedVersion,
+    majorVersion,
+    minorVersion,
+    patchVersion,
+    tag,
+    name,
+  },
+  resolvedSha
+) {
   if (resolvedVersion) core.setOutput('resolved-version', resolvedVersion)
   if (majorVersion) core.setOutput('major-version', majorVersion)
   if (minorVersion) core.setOutput('minor-version', minorVersion)
   if (patchVersion) core.setOutput('patch-version', patchVersion)
   if (tag) core.setOutput('tag-name', tag)
   if (name) core.setOutput('name', name)
+  if (resolvedSha) core.setOutput('resolved-sha', resolvedSha)
   core.setOutput('body', body)
+}
+
+// A full-length (40 hex) commit SHA.
+const FULL_SHA_REGEX = /^[\da-f]{40}$/i
+
+/**
+ * Resolves the release target to a fixed, point-in-time commit SHA so the
+ * release can be pinned to exactly what this run evaluated (immune to the
+ * branch moving between invocations). Resolution order, highest priority first:
+ *   1. The finalize target's own `target_commitish`, when a `prepared-release-id`
+ *      pass resolved a release already pinned to a SHA — reuses the commit
+ *      frozen by the earlier invocation so the finalize re-evaluates the same
+ *      snapshot.
+ *   2. `targetCommitish`, when it is itself a SHA (an explicit `commitish` SHA).
+ *   3. `GITHUB_SHA` — the exact commit that triggered this run, when it is a
+ *      valid 40-hex SHA (i.e. running in GitHub Actions) — but only on the
+ *      default path, where it is the tip of the target ref.
+ * Returns `undefined` when none apply, leaving the existing ref behavior
+ * intact. The auto-pin (case 3) is deliberately skipped when an explicit branch
+ * `commitish` is set (opt-out) or when `filter-by-commitish` is enabled — that
+ * feature matches releases by branch name, so writing a SHA into
+ * `target_commitish` would break selection on later runs. That opt-out is
+ * itself skipped on a `prepared-release-id` finalize (`finalizeRelease`
+ * present): the release is targeted by a deterministic point-read, so
+ * `filter-by-commitish` (a list-selection heuristic) is moot for it and must
+ * not suppress the pin.
+ */
+function resolveTargetSha({
+  targetCommitish,
+  hasExplicitCommitish,
+  filterByCommitish,
+  finalizeRelease,
+}) {
+  const finalizeSha = finalizeRelease && finalizeRelease.target_commitish
+  if (finalizeSha && FULL_SHA_REGEX.test(finalizeSha)) {
+    return finalizeSha
+  }
+  if (FULL_SHA_REGEX.test(targetCommitish)) {
+    return targetCommitish
+  }
+  const isReleaseIdFinalize = Boolean(finalizeRelease)
+  if (
+    !hasExplicitCommitish &&
+    (!filterByCommitish || isReleaseIdFinalize) &&
+    FULL_SHA_REGEX.test(process.env.GITHUB_SHA || '')
+  ) {
+    return process.env.GITHUB_SHA
+  }
+  return
+}
+
+/**
+ * Parses the `not-ready` action input into a normalized value.
+ *
+ * Returns:
+ * - `false` when the input is empty, undefined, or the string "false"
+ * - `true` when the input is the string "true" (use default banner message)
+ * - the original string for any other truthy value (custom banner message)
+ */
+function parseNotReadyInput(raw) {
+  if (!raw) return false
+  const lower = raw.toLowerCase()
+  if (lower === 'false') return false
+  if (lower === 'true') return true
+  return raw
+}
+
+/**
+ * Formats a Date as "YYYY-MM-DD h:mmam/pm Pacific" in America/Los_Angeles.
+ */
+function formatPacificTimestamp(date) {
+  const options = {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  }
+  const parts = new Intl.DateTimeFormat('en-US', options).formatToParts(date)
+  const get = (type) => parts.find((p) => p.type === type)?.value || ''
+  const year = get('year')
+  const month = get('month')
+  const day = get('day')
+  const hour = get('hour')
+  const minute = get('minute')
+  const dayPeriod = get('dayPeriod').toLowerCase()
+  return `${year}-${month}-${day} ${hour}:${minute}${dayPeriod} Pacific`
+}
+
+/**
+ * Builds the commit URL from GitHub Actions environment variables.
+ * Returns null when not running in GitHub Actions.
+ */
+function getCommitUrl() {
+  const serverUrl = process.env.GITHUB_SERVER_URL || 'https://github.com'
+  const repository = process.env.GITHUB_REPOSITORY
+  const sha = process.env.GITHUB_SHA
+  if (!repository || !sha) return null
+  return `${serverUrl}/${repository}/commit/${sha}`
+}
+
+/**
+ * Builds the active workflow run URL from GitHub Actions environment variables.
+ * Returns `null` when not running in GitHub Actions.
+ */
+function getWorkflowRunUrl() {
+  const serverUrl = process.env.GITHUB_SERVER_URL || 'https://github.com'
+  const repository = process.env.GITHUB_REPOSITORY
+  const runId = process.env.GITHUB_RUN_ID
+  if (!repository || !runId) return null
+  return `${serverUrl}/${repository}/actions/runs/${runId}`
 }
